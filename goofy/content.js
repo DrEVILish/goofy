@@ -6,6 +6,8 @@ window.__GOOFY = {
 
   IGNORED_SNIPPET_PREFIXES: ["You sent an attachment.", "You: "],
 
+  TOP_LEFT_CONTROL_SELECTOR: '[role="button"], button, a',
+
   INTERACTIVE_DRAG_EXCLUDE_SELECTOR: [
     "a",
     "button",
@@ -80,6 +82,8 @@ window.__GOOFY = {
   lastBadgeCount: null,
   lastThemeColor: null,
   hasReportedThreadsHealth: false,
+  lastMarkedHeaders: null,
+  lastMarkedLightboxControls: null,
 
   postToNative: function (message) {
     if (
@@ -381,6 +385,96 @@ window.__GOOFY = {
     };
   },
 
+  isDescendantOrSelf: function (ancestor, node) {
+    if (!ancestor || !node) return false;
+    if (ancestor === node) return true;
+    if (typeof ancestor.contains === "function") {
+      return ancestor.contains(node);
+    }
+    let current = node.parentElement || null;
+    while (current) {
+      if (current === ancestor) return true;
+      current = current.parentElement || null;
+    }
+    return false;
+  },
+
+  isBoundedHeaderRow: function (element) {
+    if (!element) return false;
+    if (
+      this.hasVisibleDescendant(element, '[role="grid"]') ||
+      this.hasVisibleDescendant(element, 'input[type="search"]') ||
+      this.hasVisibleDescendant(element, '[role="tablist"]')
+    ) {
+      return false;
+    }
+    if (typeof element.getBoundingClientRect === "function") {
+      if (element.getBoundingClientRect().height > 90) return false;
+    }
+    return true;
+  },
+
+  getUnshiftedLeft: function (element) {
+    if (!element || typeof element.getBoundingClientRect !== "function") {
+      return Infinity;
+    }
+    let left = element.getBoundingClientRect().left;
+    if (
+      document.documentElement?.classList?.contains?.("goofy-fullscreen") ||
+      typeof getComputedStyle !== "function"
+    ) {
+      return left;
+    }
+    if (element.getAttribute?.("data-goofy-lightbox-control") === "true") {
+      const marginLeft = parseFloat(getComputedStyle(element)?.marginLeft);
+      if (Number.isFinite(marginLeft) && marginLeft > 0) {
+        left -= marginLeft;
+      }
+      return left;
+    }
+    const position = getComputedStyle(element)?.position || "";
+    if (position === "fixed" || position === "absolute") {
+      return left;
+    }
+    let current = element;
+    while (current) {
+      if (current.getAttribute?.("data-goofy-header") === "true") {
+        const paddingLeft = parseFloat(getComputedStyle(current)?.paddingLeft);
+        if (Number.isFinite(paddingLeft) && paddingLeft > 0) {
+          left -= paddingLeft;
+        }
+        break;
+      }
+      current = current.parentElement || null;
+    }
+    return left;
+  },
+
+  getVisibleTopLeftMains: function () {
+    return this.queryAll(document, '[role="main"]').filter((main) => {
+      if (!this.isElementVisible(main)) return false;
+      if (typeof main.getBoundingClientRect === "function") {
+        const rect = main.getBoundingClientRect();
+        return rect.left < 40 && rect.top < 60;
+      }
+      return true;
+    });
+  },
+
+  getVisibleTopLeftDialogs: function () {
+    return this.queryAll(document, '[role="dialog"]').filter((dialog) => {
+      if (!this.isElementVisible(dialog)) return false;
+      if (typeof dialog.getBoundingClientRect !== "function") return false;
+      const rect = dialog.getBoundingClientRect();
+      return (
+        rect.left < 40 &&
+        rect.top < 40 &&
+        rect.width > 200 &&
+        rect.height > 200
+      );
+    });
+  },
+
   markSidebarHeader: function () {
     const navs = this.getVisibleSidebarNavs();
     const targets = new Set();
@@ -416,16 +510,8 @@ window.__GOOFY = {
           let candidate = heading.parentElement || null;
           let best = null;
           while (candidate && candidate !== nav) {
-            if (
-              this.hasVisibleDescendant(candidate, '[role="grid"]') ||
-              this.hasVisibleDescendant(candidate, 'input[type="search"]') ||
-              this.hasVisibleDescendant(candidate, '[role="tablist"]')
-            ) {
+            if (!this.isBoundedHeaderRow(candidate)) {
               break;
-            }
-            if (typeof candidate.getBoundingClientRect === "function") {
-              const rect = candidate.getBoundingClientRect();
-              if (rect.height > 90) break;
             }
             best = candidate;
             candidate = candidate.parentElement || null;
@@ -454,10 +540,167 @@ window.__GOOFY = {
         target = divs[0] || null;
       }
 
-      if (target) targets.add(target);
+      let navTargets = target ? [target] : [];
+      const topLeftControls = this.queryAll(
+        nav,
+        this.TOP_LEFT_CONTROL_SELECTOR,
+      ).filter((el) => {
+        if (!this.isElementVisible(el)) return false;
+        if (el.closest?.('[role="grid"], [role="tablist"]')) return false;
+        if (typeof el.getBoundingClientRect !== "function") return false;
+        return (
+          el.getBoundingClientRect().top < 52 && this.getUnshiftedLeft(el) < 36
+        );
+      });
+
+      for (const control of topLeftControls) {
+        if (navTargets.some((t) => this.isDescendantOrSelf(t, control))) {
+          continue;
+        }
+        let commonRow = null;
+        if (target) {
+          let candidate = target.parentElement || null;
+          while (candidate && candidate !== nav) {
+            if (!this.isBoundedHeaderRow(candidate)) {
+              break;
+            }
+            if (this.isDescendantOrSelf(candidate, control)) {
+              commonRow = candidate;
+              break;
+            }
+            candidate = candidate.parentElement || null;
+          }
+        }
+        if (commonRow) {
+          navTargets = navTargets.filter(
+            (t) => !this.isDescendantOrSelf(commonRow, t),
+          );
+          target = commonRow;
+          navTargets.push(commonRow);
+        } else {
+          let candidate = control.parentElement || null;
+          let best = null;
+          while (candidate && candidate !== nav) {
+            if (!this.isBoundedHeaderRow(candidate)) {
+              break;
+            }
+            best = candidate;
+            candidate = candidate.parentElement || null;
+          }
+          const controlRow = best || control;
+          if (!navTargets.some((t) => this.isDescendantOrSelf(t, controlRow))) {
+            navTargets = navTargets.filter(
+              (t) => !this.isDescendantOrSelf(controlRow, t),
+            );
+            navTargets.push(controlRow);
+          }
+        }
+      }
+
+      for (const navTarget of navTargets) {
+        targets.add(navTarget);
+      }
     }
 
-    const existing = this.queryAll(document, '[data-goofy-header="true"]');
+    if (navs.length === 0) {
+      for (const main of this.getVisibleTopLeftMains()) {
+        let mainTarget = null;
+        const headers = this.queryAll(main, "header").filter((el) => {
+          if (!this.isElementVisible(el)) return false;
+          if (typeof el.getBoundingClientRect === "function") {
+            const rect = el.getBoundingClientRect();
+            return rect.top < 60 && rect.left < 40;
+          }
+          return true;
+        });
+        if (headers.length > 0) {
+          mainTarget = headers[0];
+        }
+        if (!mainTarget && typeof main.querySelectorAll === "function") {
+          const divs = this.queryAll(main, "div").filter((el) => {
+            if (!this.isElementVisible(el)) return false;
+            if (typeof el.getBoundingClientRect !== "function") return false;
+            const rect = el.getBoundingClientRect();
+            if (
+              !(
+                rect.top < 30 &&
+                rect.height >= 28 &&
+                rect.height <= 90 &&
+                rect.left < 40
+              )
+            ) {
+              return false;
+            }
+            return !this.hasVisibleDescendant(el, '[role="grid"]');
+          });
+          mainTarget = divs[0] || null;
+        }
+        if (mainTarget) targets.add(mainTarget);
+      }
+    }
+
+    const lightboxTargets = new Set();
+    for (const dialog of this.getVisibleTopLeftDialogs()) {
+      const dialogControls = this.queryAll(
+        dialog,
+        this.TOP_LEFT_CONTROL_SELECTOR,
+      ).filter((el) => {
+        if (!this.isElementVisible(el)) return false;
+        if (typeof el.getBoundingClientRect !== "function") return false;
+        return (
+          el.getBoundingClientRect().top < 52 && this.getUnshiftedLeft(el) < 38
+        );
+      });
+
+      for (const control of dialogControls) {
+        const position =
+          typeof getComputedStyle === "function"
+            ? getComputedStyle(control)?.position || ""
+            : "";
+        const isOutOfFlow = position === "fixed" || position === "absolute";
+        if (!isOutOfFlow) {
+          let candidate = control.parentElement || null;
+          let topBar = null;
+          while (candidate && candidate !== dialog) {
+            if (typeof candidate.getBoundingClientRect === "function") {
+              const rect = candidate.getBoundingClientRect();
+              if (
+                rect.top < 30 &&
+                rect.height >= 28 &&
+                rect.height <= 90 &&
+                rect.left < 40 &&
+                rect.width >= 200
+              ) {
+                topBar = candidate;
+              }
+            }
+            candidate = candidate.parentElement || null;
+          }
+          if (topBar) {
+            targets.add(topBar);
+            continue;
+          }
+        }
+        if (
+          Array.from(lightboxTargets).some((t) =>
+            this.isDescendantOrSelf(t, control),
+          )
+        ) {
+          continue;
+        }
+        for (const existing of Array.from(lightboxTargets)) {
+          if (this.isDescendantOrSelf(control, existing)) {
+            lightboxTargets.delete(existing);
+          }
+        }
+        lightboxTargets.add(control);
+      }
+    }
+
+    const existing = new Set([
+      ...this.queryAll(document, '[data-goofy-header="true"]'),
+      ...(this.lastMarkedHeaders || []),
+    ]);
     for (const el of existing) {
       if (!targets.has(el)) {
         el.removeAttribute?.("data-goofy-header");
@@ -466,16 +709,35 @@ window.__GOOFY = {
     for (const target of targets) {
       target.setAttribute?.("data-goofy-header", "true");
     }
-    return Array.from(targets);
+    this.lastMarkedHeaders = targets;
+
+    const existingLightbox = new Set([
+      ...this.queryAll(document, '[data-goofy-lightbox-control="true"]'),
+      ...(this.lastMarkedLightboxControls || []),
+    ]);
+    for (const el of existingLightbox) {
+      if (!lightboxTargets.has(el)) {
+        el.removeAttribute?.("data-goofy-lightbox-control");
+      }
+    }
+    for (const control of lightboxTargets) {
+      control.setAttribute?.("data-goofy-lightbox-control", "true");
+    }
+    this.lastMarkedLightboxControls = lightboxTargets;
+
+    return Array.from(new Set([...targets, ...lightboxTargets]));
   },
 
   observeSidebarHeader: function () {
     let lastHref = window.location?.href || "";
+    let lastHasNav = this.getVisibleSidebarNavs().length > 0;
     let lastMarked = this.markSidebarHeader();
     const pendingTimers = new Set();
+    let resizeTimer = null;
 
     const refresh = () => {
       lastHref = window.location?.href || "";
+      lastHasNav = this.getVisibleSidebarNavs().length > 0;
       lastMarked = this.markSidebarHeader();
     };
 
@@ -503,26 +765,62 @@ window.__GOOFY = {
       refresh();
       scheduleRefreshBurst();
     };
+    const onResize = () => {
+      if (resizeTimer !== null) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        refresh();
+      }, 100);
+    };
     if (typeof window.addEventListener === "function") {
       window.addEventListener("popstate", onHistoryChange, false);
       window.addEventListener("hashchange", onHistoryChange, false);
+      window.addEventListener("resize", onResize, false);
     }
 
-    const hasUncoveredSidebarHeading = () => {
-      for (const nav of this.getVisibleSidebarNavs()) {
-        const headings =
-          typeof nav.querySelectorAll === "function"
-            ? Array.from(nav.querySelectorAll('h1, h2, [role="heading"]'))
-            : [];
+    const hasUncoveredTopLeftElement = () => {
+      if (document.documentElement?.classList?.contains?.("goofy-fullscreen")) {
+        return false;
+      }
+      const isControlInZone = (el, maxLeft) => {
+        if (
+          !this.isElementVisible(el) ||
+          typeof el.getBoundingClientRect !== "function"
+        ) {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.left < maxLeft && rect.top < 52;
+      };
+      const navs = this.getVisibleSidebarNavs();
+      for (const nav of navs) {
+        const headings = this.queryAll(nav, 'h1, h2, [role="heading"]');
         for (const heading of headings) {
-          if (
-            !this.isElementVisible(heading) ||
-            typeof heading.getBoundingClientRect !== "function"
-          ) {
-            continue;
+          if (isControlInZone(heading, 36)) return true;
+        }
+        const controls = this.queryAll(nav, this.TOP_LEFT_CONTROL_SELECTOR);
+        for (const control of controls) {
+          if (control.closest?.('[role="grid"], [role="tablist"]')) continue;
+          if (isControlInZone(control, 36)) return true;
+        }
+      }
+      if (navs.length === 0) {
+        for (const main of this.getVisibleTopLeftMains()) {
+          const headings = this.queryAll(main, 'h1, h2, [role="heading"]');
+          for (const heading of headings) {
+            if (isControlInZone(heading, 36)) return true;
           }
-          const rect = heading.getBoundingClientRect();
-          if (rect.left < 36 && rect.top < 52) return true;
+          const controls = this.queryAll(main, this.TOP_LEFT_CONTROL_SELECTOR);
+          for (const control of controls) {
+            if (control.closest?.('[role="grid"], [role="tablist"]')) continue;
+            if (isControlInZone(control, 36)) return true;
+          }
+        }
+      }
+      for (const dialog of this.getVisibleTopLeftDialogs()) {
+        const controls = this.queryAll(dialog, this.TOP_LEFT_CONTROL_SELECTOR);
+        for (const control of controls) {
+          if (isControlInZone(control, 38)) return true;
         }
       }
       return false;
@@ -530,16 +828,19 @@ window.__GOOFY = {
 
     const healthTimer = setInterval(() => {
       const currentHref = window.location?.href || "";
+      const currentHasNav = this.getVisibleSidebarNavs().length > 0;
       const markedStale = lastMarked.some(
         (el) => !document.contains(el) || !this.isElementVisible(el),
       );
       const missingMarker =
-        lastMarked.length === 0 && this.getVisibleSidebarNavs().length > 0;
+        lastMarked.length === 0 &&
+        (currentHasNav || this.getVisibleTopLeftMains().length > 0);
       if (
         currentHref !== lastHref ||
+        currentHasNav !== lastHasNav ||
         markedStale ||
         missingMarker ||
-        hasUncoveredSidebarHeading()
+        hasUncoveredTopLeftElement()
       ) {
         refresh();
       }
@@ -548,6 +849,10 @@ window.__GOOFY = {
     return {
       disconnect: () => {
         clearInterval(healthTimer);
+        if (resizeTimer !== null) {
+          clearTimeout(resizeTimer);
+          resizeTimer = null;
+        }
         for (const id of pendingTimers) {
           clearTimeout(id);
         }
@@ -561,6 +866,7 @@ window.__GOOFY = {
         if (typeof window.removeEventListener === "function") {
           window.removeEventListener("popstate", onHistoryChange, false);
           window.removeEventListener("hashchange", onHistoryChange, false);
+          window.removeEventListener("resize", onResize, false);
         }
       },
     };

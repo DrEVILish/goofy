@@ -459,6 +459,11 @@ enum WebKitIntegrationTests {
         expectTrue(WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: []), "chrome accepts unmodified single click")
         expectTrue(!WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.command]), "chrome rejects command click")
 
+        NotificationCenter.default.post(name: NSWindow.didEnterFullScreenNotification, object: window)
+        expectTrue(chrome.trafficLightsView.isHidden, "didEnterFullScreen hides vertical traffic lights")
+        NotificationCenter.default.post(name: NSWindow.didExitFullScreenNotification, object: window)
+        expectTrue(!chrome.trafficLightsView.isHidden, "didExitFullScreen restores vertical traffic lights")
+
         chrome.stop()
         window.close()
     }
@@ -1217,6 +1222,264 @@ enum WebKitIntegrationTests {
         ucc.removeScriptMessageHandler(forName: "goofy", contentWorld: .defaultClient)
     }
 
+    static func testLightboxAndNarrowLayoutGeometry(repoDir: URL) {
+        let cssURL = repoDir.appendingPathComponent("goofy/style.css")
+        let jsURL = repoDir.appendingPathComponent("goofy/content.js")
+
+        guard let cssContent = try? String(contentsOf: cssURL, encoding: .utf8),
+            let jsContent = try? String(contentsOf: jsURL, encoding: .utf8)
+        else {
+            failed += 1
+            print("FAIL could not read style.css or content.js from \(repoDir.path)")
+            return
+        }
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+
+        let capture = CaptureHandler()
+        let ucc = WKUserContentController()
+        ucc.add(WeakScriptMessageHandler(capture), contentWorld: .defaultClient, name: "goofy")
+
+        let escapedCSS = cssContent
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "`", with: "\\`")
+            .replacingOccurrences(of: "$", with: "\\$")
+        let cssScript = WKUserScript(
+            source: """
+                (function() {
+                    const style = document.createElement('style');
+                    style.textContent = `\(escapedCSS)`;
+                    (document.head || document.documentElement).appendChild(style);
+                })();
+                """,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        )
+        ucc.addUserScript(cssScript)
+
+        let jsScript = WKUserScript(
+            source: jsContent,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true,
+            in: .defaultClient
+        )
+        ucc.addUserScript(jsScript)
+        configuration.userContentController = ucc
+
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 600), configuration: configuration)
+        let navWaiter = NavWaiter()
+        webView.navigationDelegate = navWaiter
+
+        let html = """
+            <!doctype html>
+            <html>
+            <head>
+              <style>
+                body { margin: 0; padding: 0; }
+                button { margin: 0; border: 0; padding: 0; -webkit-appearance: none; appearance: none; }
+              </style>
+            </head>
+            <body>
+              <div role="navigation" id="sidebar-nav" style="position: fixed; top: 0; left: 0; width: 320px; height: 600px;">
+                <div id="subpage-common-row" style="display: flex; align-items: center; width: 320px; height: 48px;">
+                  <div id="back-wrapper">
+                    <button type="button" id="subpage-back-btn" style="width: 32px; height: 32px;">Back</button>
+                  </div>
+                  <header id="subpage-inner-header" style="display: flex; align-items: center; height: 48px;">
+                    <h1 class="html-h1" style="margin: 0;">Requests</h1>
+                  </header>
+                </div>
+              </div>
+              <div role="main" id="main-pane" style="position: fixed; top: 0; left: 0; width: 520px; height: 600px; display: none;">
+                <div id="main-topbar" style="display: flex; align-items: center; width: 520px; height: 48px;">
+                  <button type="button" id="main-back-btn" style="width: 32px; height: 32px;">Back</button>
+                </div>
+              </div>
+            </body>
+            </html>
+            """
+
+        webView.loadHTMLString(html, baseURL: URL(string: "https://www.facebook.com/messages/")!)
+        expectTrue(pumpUntil(timeout: 10.0) { navWaiter.finished }, "lightbox/narrow geometry page loaded")
+        expectTrue(navWaiter.failedError == nil, "lightbox/narrow geometry page loaded without error")
+
+        // 1. Sub-page Back button in sibling wrapper outside <header>
+        let (subPageResult, subPageErr) = evalJS(
+            webView,
+            """
+            return (() => {
+              const row = document.getElementById('subpage-common-row');
+              const inner = document.getElementById('subpage-inner-header');
+              const btn = document.getElementById('subpage-back-btn');
+              window.__GOOFY.markSidebarHeader();
+              const run1Row = row.getAttribute('data-goofy-header');
+              const run1Inner = inner.getAttribute('data-goofy-header');
+              const run1Left = btn.getBoundingClientRect().left;
+              window.__GOOFY.markSidebarHeader();
+              const run2Row = row.getAttribute('data-goofy-header');
+              const run2Left = btn.getBoundingClientRect().left;
+              return { run1Row, run1Inner, run1Left, run2Row, run2Left };
+            })();
+            """,
+            in: .defaultClient
+        )
+        expectTrue(subPageErr == nil, "sub-page sibling Back button geometry check succeeded")
+        let subPageDict = subPageResult as? [String: Any]
+        expectEqual(subPageDict?["run1Row"] as? String, "true", "sub-page common row marked on run 1")
+        expectTrue(subPageDict?["run1Inner"] == nil || subPageDict?["run1Inner"] is NSNull, "sub-page inner <header> not double-marked")
+        expectTrue(((subPageDict?["run1Left"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "sub-page Back button shifted >= 38px on run 1")
+        expectEqual(subPageDict?["run2Row"] as? String, "true", "sub-page common row stays marked on run 2")
+        expectTrue(((subPageDict?["run2Left"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "sub-page Back button stays shifted >= 38px on run 2")
+
+        // 2. Standalone fixed lightbox close button in windowed vs fullscreen vs closed
+        let (standaloneResult, standaloneErr) = evalJS(
+            webView,
+            """
+            return (() => {
+              const dialog = document.createElement('div');
+              dialog.setAttribute('role', 'dialog');
+              dialog.style.cssText = 'position: fixed; top: 0; left: 0; width: 520px; height: 600px;';
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.id = 'lb-standalone-close';
+              btn.style.cssText = 'position: fixed; top: 12px; left: 0px; width: 36px; height: 36px;';
+              btn.textContent = 'Close';
+              dialog.appendChild(btn);
+              document.body.appendChild(dialog);
+
+              window.__GOOFY.markSidebarHeader();
+              const run1Attr = btn.getAttribute('data-goofy-lightbox-control');
+              const run1Margin = getComputedStyle(btn).marginLeft;
+              const run1Left = btn.getBoundingClientRect().left;
+
+              window.__GOOFY.markSidebarHeader();
+              const run2Attr = btn.getAttribute('data-goofy-lightbox-control');
+              const run2Left = btn.getBoundingClientRect().left;
+
+              document.documentElement.classList.add('goofy-fullscreen');
+              const fsMargin = getComputedStyle(btn).marginLeft;
+              const fsLeft = btn.getBoundingClientRect().left;
+
+              document.documentElement.classList.remove('goofy-fullscreen');
+              const restoredLeft = btn.getBoundingClientRect().left;
+
+              dialog.remove();
+              window.__GOOFY.markSidebarHeader();
+              const afterCloseCount = document.querySelectorAll('[data-goofy-lightbox-control="true"]').length;
+              return { run1Attr, run1Margin, run1Left, run2Attr, run2Left, fsMargin, fsLeft, restoredLeft, afterCloseCount };
+            })();
+            """,
+            in: .defaultClient
+        )
+        expectTrue(standaloneErr == nil, "standalone lightbox geometry check succeeded")
+        let standaloneDict = standaloneResult as? [String: Any]
+        expectEqual(standaloneDict?["run1Attr"] as? String, "true", "standalone lightbox close button marked")
+        expectEqual(standaloneDict?["run1Margin"] as? String, "38px", "standalone lightbox close button marginLeft is 38px")
+        expectTrue(((standaloneDict?["run1Left"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "standalone lightbox close button shifted >= 38px on run 1")
+        expectEqual(standaloneDict?["run2Attr"] as? String, "true", "standalone lightbox close button stays marked on run 2")
+        expectTrue(((standaloneDict?["run2Left"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "standalone lightbox close button stays >= 38px on run 2")
+        expectEqual(standaloneDict?["fsMargin"] as? String, "0px", "standalone lightbox marginLeft returns to 0px in fullscreen")
+        expectEqual((standaloneDict?["fsLeft"] as? NSNumber)?.doubleValue, 0.0, "standalone lightbox left returns to 0px in fullscreen")
+        expectTrue(((standaloneDict?["restoredLeft"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "standalone lightbox restores >= 38px after exiting fullscreen")
+        expectEqual(standaloneDict?["afterCloseCount"] as? Int, 0, "stale data-goofy-lightbox-control cleared on dialog close")
+
+        // 3. Top-bar lightbox dialog in windowed vs fullscreen vs closed
+        let (topBarResult, topBarErr) = evalJS(
+            webView,
+            """
+            return (() => {
+              const dialog = document.createElement('div');
+              dialog.setAttribute('role', 'dialog');
+              dialog.style.cssText = 'position: fixed; top: 0; left: 0; width: 520px; height: 600px;';
+              const bar = document.createElement('div');
+              bar.id = 'lb-topbar';
+              bar.style.cssText = 'width: 520px; height: 48px; display: flex; align-items: center;';
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.style.cssText = 'width: 32px; height: 32px;';
+              btn.textContent = 'Close';
+              bar.appendChild(btn);
+              dialog.appendChild(bar);
+              document.body.appendChild(dialog);
+
+              window.__GOOFY.markSidebarHeader();
+              const barAttr = bar.getAttribute('data-goofy-header');
+              const btnLightboxAttr = btn.getAttribute('data-goofy-lightbox-control');
+              const run1Pad = getComputedStyle(bar).paddingLeft;
+              const run1Left = btn.getBoundingClientRect().left;
+
+              window.__GOOFY.markSidebarHeader();
+              const run2Left = btn.getBoundingClientRect().left;
+
+              document.documentElement.classList.add('goofy-fullscreen');
+              const fsPad = getComputedStyle(bar).paddingLeft;
+              const fsLeft = btn.getBoundingClientRect().left;
+              document.documentElement.classList.remove('goofy-fullscreen');
+
+              dialog.remove();
+              window.__GOOFY.markSidebarHeader();
+              const barAfterClose = bar.getAttribute('data-goofy-header');
+              return { barAttr, btnLightboxAttr, run1Pad, run1Left, run2Left, fsPad, fsLeft, barAfterClose };
+            })();
+            """,
+            in: .defaultClient
+        )
+        expectTrue(topBarErr == nil, "top-bar lightbox geometry check succeeded")
+        let topBarDict = topBarResult as? [String: Any]
+        expectEqual(topBarDict?["barAttr"] as? String, "true", "lightbox top bar marked with data-goofy-header")
+        expectTrue(topBarDict?["btnLightboxAttr"] == nil || topBarDict?["btnLightboxAttr"] is NSNull, "top-bar lightbox button not marked as standalone")
+        expectEqual(topBarDict?["run1Pad"] as? String, "38px", "lightbox top bar paddingLeft is 38px")
+        expectTrue(((topBarDict?["run1Left"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "lightbox top bar button shifted >= 38px on run 1")
+        expectTrue(((topBarDict?["run2Left"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "lightbox top bar button stays >= 38px on run 2")
+        expectEqual(topBarDict?["fsPad"] as? String, "0px", "lightbox top bar paddingLeft returns to 0px in fullscreen")
+        expectEqual((topBarDict?["fsLeft"] as? NSNumber)?.doubleValue, 0.0, "lightbox top bar button returns to 0px in fullscreen")
+        expectTrue(topBarDict?["barAfterClose"] == nil || topBarDict?["barAfterClose"] is NSNull, "lightbox top bar unmarked on dialog close")
+
+        // 4. Narrow-width [role="main"] fallback when sidebar is hidden, plus unmarking when sidebar returns
+        let (narrowResult, narrowErr) = evalJS(
+            webView,
+            """
+            return (() => {
+              const nav = document.getElementById('sidebar-nav');
+              const main = document.getElementById('main-pane');
+              const mainBar = document.getElementById('main-topbar');
+              const mainBtn = document.getElementById('main-back-btn');
+
+              nav.style.display = 'none';
+              main.style.display = 'block';
+              window.__GOOFY.markSidebarHeader();
+              const markedNarrow = mainBar.getAttribute('data-goofy-header');
+              const padNarrow = getComputedStyle(mainBar).paddingLeft;
+              const leftNarrow = mainBtn.getBoundingClientRect().left;
+
+              document.documentElement.classList.add('goofy-fullscreen');
+              const leftFullScreen = mainBtn.getBoundingClientRect().left;
+              document.documentElement.classList.remove('goofy-fullscreen');
+
+              nav.style.display = 'block';
+              main.style.display = 'none';
+              window.__GOOFY.markSidebarHeader();
+              const markedAfterReturn = mainBar.getAttribute('data-goofy-header');
+              const padAfterReturn = getComputedStyle(mainBar).paddingLeft;
+              return { markedNarrow, padNarrow, leftNarrow, leftFullScreen, markedAfterReturn, padAfterReturn };
+            })();
+            """,
+            in: .defaultClient
+        )
+        expectTrue(narrowErr == nil, "narrow-width [role=\"main\"] geometry check succeeded")
+        let narrowDict = narrowResult as? [String: Any]
+        expectEqual(narrowDict?["markedNarrow"] as? String, "true", "narrow [role=\"main\"] top bar marked when sidebar hidden")
+        expectEqual(narrowDict?["padNarrow"] as? String, "38px", "narrow [role=\"main\"] top bar paddingLeft is 38px")
+        expectTrue(((narrowDict?["leftNarrow"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "narrow [role=\"main\"] Back button shifted >= 38px")
+        expectEqual((narrowDict?["leftFullScreen"] as? NSNumber)?.doubleValue, 0.0, "narrow [role=\"main\"] Back button returns to 0px in fullscreen")
+        expectTrue(narrowDict?["markedAfterReturn"] == nil || narrowDict?["markedAfterReturn"] is NSNull, "narrow [role=\"main\"] top bar unmarked when sidebar returns")
+        expectEqual(narrowDict?["padAfterReturn"] as? String, "0px", "narrow [role=\"main\"] top bar paddingLeft cleared when sidebar returns")
+
+        ucc.removeScriptMessageHandler(forName: "goofy", contentWorld: .defaultClient)
+    }
+
     static func main() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let repoPath = CommandLine.arguments.count > 1
@@ -1236,6 +1499,7 @@ enum WebKitIntegrationTests {
         testPrepareDownloadDestination(repoDir: repoURL)
         testSafariLoginControllerCloseCleanup()
         testWebViewEndToEnd(repoDir: repoURL)
+        testLightboxAndNarrowLayoutGeometry(repoDir: repoURL)
 
         print("WebKitIntegrationTests: \(passed) passed, \(failed) failed")
         exit(failed > 0 ? 1 : 0)

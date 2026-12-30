@@ -88,6 +88,9 @@ final class WindowChromeController: NSObject {
             self, selector: #selector(windowWillEnterFullScreen(_:)),
             name: NSWindow.willEnterFullScreenNotification, object: window)
         center.addObserver(
+            self, selector: #selector(windowDidEnterFullScreen(_:)),
+            name: NSWindow.didEnterFullScreenNotification, object: window)
+        center.addObserver(
             self, selector: #selector(windowWillExitFullScreen(_:)),
             name: NSWindow.willExitFullScreenNotification, object: window)
         center.addObserver(
@@ -165,8 +168,10 @@ final class WindowChromeController: NSObject {
                 "document.documentElement.style.removeProperty('--goofy-traffic-lights-inset');"
         }
         let script = """
-            document.documentElement.classList.toggle('goofy-fullscreen', \(fullScreen ? "true" : "false"));
-            \(insetJS)
+            if (document.documentElement) {
+                document.documentElement.classList.toggle('goofy-fullscreen', \(fullScreen ? "true" : "false"));
+                \(insetJS)
+            }
             """
         webView.evaluateJavaScript(script, in: nil, in: .page) { result in
             if case .failure(let error) = result {
@@ -199,6 +204,11 @@ final class WindowChromeController: NSObject {
     }
 
     @objc private func windowWillEnterFullScreen(_ notification: Notification) {
+        trafficLightsView.isHidden = true
+        applyLayoutToWebView(isFullScreen: true)
+    }
+
+    @objc private func windowDidEnterFullScreen(_ notification: Notification) {
         trafficLightsView.isHidden = true
         applyLayoutToWebView(isFullScreen: true)
     }

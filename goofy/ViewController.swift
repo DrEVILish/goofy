@@ -452,6 +452,10 @@ extension ViewController: WKNavigationDelegate {
         download.delegate = self
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        chromeController.applyLayoutToWebView()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url else { return }
         reloadController?.didFinishNavigation()

@@ -28,6 +28,8 @@ function createFakeEnvironment({
   prefersDark = true,
   enableMatchMedia = false,
   markedHeaders = null,
+  markedLightboxControls = null,
+  contains = null,
   enableEvents = false,
   enableWindowEvents = false,
 } = {}) {
@@ -116,6 +118,7 @@ function createFakeEnvironment({
         }
       : {}),
     contains(el) {
+      if (contains) return contains(el);
       return currentGridPresent && el === gridElement;
     },
     querySelector(sel) {
@@ -164,6 +167,15 @@ function createFakeEnvironment({
       }
       if (sel === '[data-goofy-header="true"]') {
         return markedHeaders ? markedHeaders() : [];
+      }
+      if (sel === '[data-goofy-lightbox-control="true"]') {
+        return markedLightboxControls ? markedLightboxControls() : [];
+      }
+      if (sel === '[role="main"]' || sel === '[role="dialog"]') {
+        if (surfaceElements && sel in surfaceElements) {
+          return surfaceElements[sel] ? [surfaceElements[sel]] : [];
+        }
+        return [];
       }
       if (
         sel === '[role="navigation"] header' ||
@@ -2052,4 +2064,351 @@ test("checkForNewMessages and updateBadgeCount scope to provided visible grid an
   env.goofy.updateBadgeCount(visibleGrid, unreadCount);
   assert.equal(gridDotQueries, 0);
   assert.deepEqual(badges(env.messages), [{ type: "badge", count: 1 }]);
+});
+
+function createTrackedNode(tagName, { parentElement = null, children = {} } = {}) {
+  const attrs = new Map();
+  const node = {
+    tagName,
+    parentElement,
+    setAttribute(k, v) {
+      attrs.set(k, v);
+      node._onAttrChange?.(k, v, true);
+    },
+    removeAttribute(k) {
+      attrs.delete(k);
+      node._onAttrChange?.(k, null, false);
+    },
+    getAttribute(k) {
+      return attrs.get(k) ?? null;
+    },
+    querySelector(sel) {
+      return children[sel] ?? null;
+    },
+  };
+  return node;
+}
+
+function createMarkerTrackers() {
+  const headers = new Set();
+  const lightboxControls = new Set();
+  const track = (node) => {
+    node._onAttrChange = (k, v, isSet) => {
+      if (k === "data-goofy-header") {
+        if (isSet && v === "true") headers.add(node);
+        else headers.delete(node);
+      }
+      if (k === "data-goofy-lightbox-control") {
+        if (isSet && v === "true") lightboxControls.add(node);
+        else lightboxControls.delete(node);
+      }
+    };
+    return node;
+  };
+  return {
+    track,
+    markedHeaders: () => Array.from(headers),
+    markedLightboxControls: () => Array.from(lightboxControls),
+  };
+}
+
+test("markSidebarHeader promotes common bounded row for sibling Back button, skips grid controls, and stays stable after CSS shift", () => {
+  const trackers = createMarkerTrackers();
+  const navRect = { left: 0, top: 0, width: 360, height: 700 };
+  const rowRect = { left: 0, top: 0, width: 360, height: 52 };
+
+  const commonRow = trackers.track(createTrackedNode("DIV"));
+  const header = trackers.track(createTrackedNode("HEADER", { parentElement: commonRow }));
+  const backWrap = createTrackedNode("DIV", { parentElement: commonRow });
+  const backBtn = trackers.track(createTrackedNode("BUTTON", { parentElement: backWrap }));
+  const gridRowLink = trackers.track(createTrackedNode("A"));
+  gridRowLink.closest = (sel) => (sel.includes('[role="grid"]') ? {} : null);
+
+  let cssShifted = false;
+  commonRow.getBoundingClientRect = () => rowRect;
+  commonRow.contains = (node) =>
+    node === commonRow || node === header || node === backWrap || node === backBtn;
+  header.getBoundingClientRect = () => ({ left: cssShifted ? 76 : 38, top: 4, width: 200, height: 40 });
+  backBtn.getBoundingClientRect = () => ({ left: cssShifted ? 46 : 8, top: 10, width: 32, height: 32 });
+  gridRowLink.getBoundingClientRect = () => ({ left: 8, top: 16, width: 200, height: 40 });
+
+  const nav = {
+    getBoundingClientRect: () => navRect,
+    querySelectorAll(sel) {
+      if (sel === "header") return [header];
+      if (sel === '[role="button"], button, a') return [backBtn, gridRowLink];
+      return [];
+    },
+  };
+  commonRow.parentElement = nav;
+
+  const env = createFakeEnvironment({
+    allElements: { '[role="navigation"]': [nav] },
+    markedHeaders: trackers.markedHeaders,
+    markedLightboxControls: trackers.markedLightboxControls,
+    computedStyles: (el) => {
+      if (el === commonRow && cssShifted) return { paddingLeft: "38px", position: "static" };
+      return { paddingLeft: "0px", marginLeft: "0px", position: "static" };
+    },
+  });
+
+  // First run promotes marker from <header> to common row wrapping Back button
+  env.goofy.markSidebarHeader();
+  assert.equal(commonRow.getAttribute("data-goofy-header"), "true");
+  assert.equal(header.getAttribute("data-goofy-header"), null);
+  assert.equal(gridRowLink.getAttribute("data-goofy-header"), null);
+
+  // Simulate CSS padding-left: 38px shifting Back button right; second run must remain stable
+  cssShifted = true;
+  env.goofy.markSidebarHeader();
+  assert.equal(commonRow.getAttribute("data-goofy-header"), "true");
+  assert.equal(header.getAttribute("data-goofy-header"), null);
+
+  // When common ancestor contains a visible [role="grid"] or exceeds height 90, mark both rows separately
+  const separateTrackers = createMarkerTrackers();
+  const tallContainer = separateTrackers.track(createTrackedNode("DIV"));
+  const headingRow = separateTrackers.track(createTrackedNode("DIV", { parentElement: tallContainer }));
+  const backRow = separateTrackers.track(createTrackedNode("DIV", { parentElement: tallContainer }));
+  const separateBack = separateTrackers.track(createTrackedNode("BUTTON", { parentElement: backRow }));
+  const separateHeading = createTrackedNode("H1", { parentElement: headingRow });
+  const fakeGrid = { getBoundingClientRect: () => ({ left: 0, top: 100, width: 360, height: 400 }) };
+
+  tallContainer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 360, height: 600 });
+  tallContainer.querySelectorAll = (sel) => (sel === '[role="grid"]' ? [fakeGrid] : []);
+  tallContainer.contains = (node) =>
+    node === tallContainer ||
+    node === headingRow ||
+    node === backRow ||
+    node === separateBack ||
+    node === separateHeading;
+  headingRow.getBoundingClientRect = () => ({ left: 0, top: 0, width: 360, height: 44 });
+  headingRow.contains = (node) => node === headingRow || node === separateHeading;
+  backRow.getBoundingClientRect = () => ({ left: 0, top: 0, width: 36, height: 44 });
+  backRow.contains = (node) => node === backRow || node === separateBack;
+  separateBack.getBoundingClientRect = () => ({ left: 6, top: 10, width: 28, height: 28 });
+  separateHeading.getBoundingClientRect = () => ({ left: 48, top: 12, width: 120, height: 28 });
+
+  const sepNav = {
+    getBoundingClientRect: () => navRect,
+    querySelectorAll(sel) {
+      if (sel === "header") return [];
+      if (sel === 'h1, h2, [role="heading"]') return [separateHeading];
+      if (sel === '[role="button"], button, a') return [separateBack];
+      return [];
+    },
+  };
+  tallContainer.parentElement = sepNav;
+
+  const sepEnv = createFakeEnvironment({
+    allElements: { '[role="navigation"]': [sepNav] },
+    markedHeaders: separateTrackers.markedHeaders,
+    markedLightboxControls: separateTrackers.markedLightboxControls,
+  });
+
+  sepEnv.goofy.markSidebarHeader();
+  assert.equal(headingRow.getAttribute("data-goofy-header"), "true");
+  assert.equal(backRow.getAttribute("data-goofy-header"), "true");
+  assert.equal(tallContainer.getAttribute("data-goofy-header"), null);
+});
+
+test("markSidebarHeader falls back to narrow [role=\"main\"] top bar and unmarks when sidebar returns", () => {
+  const trackers = createMarkerTrackers();
+  let navVisible = false;
+  let useDivBar = true;
+  let mainBackLeft = 8;
+
+  const navHeader = trackers.track(createTrackedNode("HEADER"));
+  navHeader.getBoundingClientRect = () =>
+    navVisible ? { left: 0, top: 0, width: 320, height: 48 } : { left: 0, top: 0, width: 0, height: 0 };
+  const nav = {
+    getBoundingClientRect: () =>
+      navVisible ? { left: 0, top: 0, width: 320, height: 700 } : { left: 0, top: 0, width: 0, height: 0 },
+    querySelectorAll: (sel) => (sel === "header" ? [navHeader] : []),
+  };
+
+  const mainHeader = trackers.track(createTrackedNode("HEADER"));
+  mainHeader.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 50 });
+  const mainDivBar = trackers.track(createTrackedNode("DIV"));
+  mainDivBar.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 48 });
+  const mainBackBtn = trackers.track(createTrackedNode("BUTTON"));
+  mainBackBtn.getBoundingClientRect = () => ({ left: mainBackLeft, top: 10, width: 32, height: 32 });
+
+  const main = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 480, height: 700 }),
+    querySelectorAll(sel) {
+      if (sel === "header") return useDivBar ? [] : [mainHeader];
+      if (sel === "div") return useDivBar ? [mainDivBar] : [];
+      if (sel === '[role="button"], button, a') return [mainBackBtn];
+      return [];
+    },
+  };
+
+  const env = createFakeEnvironment({
+    allElements: {
+      '[role="navigation"]': [nav],
+      '[role="main"]': [main],
+    },
+    markedHeaders: trackers.markedHeaders,
+    markedLightboxControls: trackers.markedLightboxControls,
+    contains: (el) => el === navHeader || el === mainHeader || el === mainDivBar || el === mainBackBtn,
+  });
+
+  // Narrow mode with div top bar
+  const handle = env.goofy.observeSidebarHeader();
+  assert.equal(mainDivBar.getAttribute("data-goofy-header"), "true");
+  assert.equal(navHeader.getAttribute("data-goofy-header"), null);
+
+  // Switch to <header> top bar inside narrow [role="main"]
+  useDivBar = false;
+  mainBackLeft = 8;
+  env.runIntervals();
+  assert.equal(mainDivBar.getAttribute("data-goofy-header"), null);
+  assert.equal(mainHeader.getAttribute("data-goofy-header"), "true");
+
+  // Unmark [role="main"] automatically when sidebar [role="navigation"] reappears
+  navVisible = true;
+  env.runIntervals();
+  assert.equal(navHeader.getAttribute("data-goofy-header"), "true");
+  assert.equal(mainHeader.getAttribute("data-goofy-header"), null);
+
+  handle.disconnect();
+});
+
+test("markSidebarHeader clears [role=\"dialog\"] lightbox controls (top-bar and standalone) and cleans up on close", () => {
+  const trackers = createMarkerTrackers();
+  let dialogOpen = true;
+  let useTopBar = true;
+  let standaloneShifted = false;
+
+  const dialog = {
+    getBoundingClientRect: () =>
+      dialogOpen ? { left: 0, top: 0, width: 900, height: 700 } : { left: 0, top: 0, width: 0, height: 0 },
+  };
+  const smallDialog = {
+    getBoundingClientRect: () => ({ left: 200, top: 150, width: 150, height: 150 }),
+    querySelectorAll: () => [smallDialogBtn],
+  };
+  const smallDialogBtn = trackers.track(createTrackedNode("BUTTON"));
+  smallDialogBtn.getBoundingClientRect = () => ({ left: 10, top: 10, width: 32, height: 32 });
+
+  const topBar = trackers.track(createTrackedNode("DIV", { parentElement: dialog }));
+  topBar.getBoundingClientRect = () => ({ left: 0, top: 0, width: 900, height: 52 });
+  const topBarClose = trackers.track(createTrackedNode("BUTTON", { parentElement: topBar }));
+  topBarClose.getBoundingClientRect = () => ({ left: 12, top: 10, width: 32, height: 32 });
+
+  const standaloneClose = trackers.track(createTrackedNode("BUTTON", { parentElement: dialog }));
+  standaloneClose.getBoundingClientRect = () => ({
+    left: standaloneShifted ? 38 : 0,
+    top: 12,
+    width: 36,
+    height: 36,
+  });
+
+  dialog.querySelectorAll = (sel) => {
+    if (sel === '[role="button"], button, a') {
+      return useTopBar ? [topBarClose] : [standaloneClose];
+    }
+    return [];
+  };
+
+  const env = createFakeEnvironment({
+    allElements: {
+      '[role="navigation"]': [],
+      '[role="main"]': [],
+      '[role="dialog"]': [smallDialog, dialog],
+    },
+    markedHeaders: trackers.markedHeaders,
+    markedLightboxControls: trackers.markedLightboxControls,
+    contains: () => dialogOpen,
+    computedStyles: (el) => {
+      if (el === standaloneClose) {
+        return {
+          position: "fixed",
+          marginLeft: standaloneShifted ? "38px" : "0px",
+          paddingLeft: "0px",
+        };
+      }
+      return { position: "static", marginLeft: "0px", paddingLeft: "0px" };
+    },
+  });
+
+  // Top-bar dialog marks container with data-goofy-header and ignores small non-top-left dialog
+  const handle = env.goofy.observeSidebarHeader();
+  assert.equal(topBar.getAttribute("data-goofy-header"), "true");
+  assert.equal(topBarClose.getAttribute("data-goofy-lightbox-control"), null);
+  assert.equal(smallDialogBtn.getAttribute("data-goofy-lightbox-control"), null);
+
+  // Standalone fixed close button gets data-goofy-lightbox-control and clears topBar header
+  useTopBar = false;
+  env.runIntervals();
+  assert.equal(topBar.getAttribute("data-goofy-header"), null);
+  assert.equal(standaloneClose.getAttribute("data-goofy-lightbox-control"), "true");
+
+  // Idempotent after CSS applies margin-left: 38px
+  standaloneShifted = true;
+  env.goofy.markSidebarHeader();
+  assert.equal(standaloneClose.getAttribute("data-goofy-lightbox-control"), "true");
+
+  // Closing the dialog removes stale data-goofy-lightbox-control marker
+  dialogOpen = false;
+  env.runIntervals();
+  assert.equal(standaloneClose.getAttribute("data-goofy-lightbox-control"), null);
+  assert.equal(topBar.getAttribute("data-goofy-header"), null);
+
+  handle.disconnect();
+});
+
+test("observeSidebarHeader registers debounced resize listener and cleans up on disconnect", () => {
+  const trackers = createMarkerTrackers();
+  let navVisible = true;
+
+  const navHeader = trackers.track(createTrackedNode("HEADER"));
+  navHeader.getBoundingClientRect = () =>
+    navVisible ? { left: 0, top: 0, width: 320, height: 48 } : { left: 0, top: 0, width: 0, height: 0 };
+  const nav = {
+    getBoundingClientRect: () =>
+      navVisible ? { left: 0, top: 0, width: 320, height: 700 } : { left: 0, top: 0, width: 0, height: 0 },
+    querySelectorAll: (sel) => (sel === "header" ? [navHeader] : []),
+  };
+
+  const mainHeader = trackers.track(createTrackedNode("HEADER"));
+  mainHeader.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 48 });
+  const main = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 480, height: 700 }),
+    querySelectorAll: (sel) => (sel === "header" ? [mainHeader] : []),
+  };
+
+  const env = createFakeEnvironment({
+    allElements: {
+      '[role="navigation"]': [nav],
+      '[role="main"]': [main],
+    },
+    markedHeaders: trackers.markedHeaders,
+    markedLightboxControls: trackers.markedLightboxControls,
+    enableWindowEvents: true,
+    contains: (el) => el === navHeader || el === mainHeader,
+  });
+
+  const handle = env.goofy.observeSidebarHeader();
+  assert.equal(env.getWindowListenerCount(), 3);
+  assert.equal(navHeader.getAttribute("data-goofy-header"), "true");
+
+  // Rapid resize events debounce refresh until timeout flushes
+  navVisible = false;
+  env.dispatchWindowEvent("resize");
+  env.dispatchWindowEvent("resize");
+  assert.equal(navHeader.getAttribute("data-goofy-header"), "true");
+  assert.equal(mainHeader.getAttribute("data-goofy-header"), null);
+
+  env.flushTimeouts();
+  assert.equal(navHeader.getAttribute("data-goofy-header"), null);
+  assert.equal(mainHeader.getAttribute("data-goofy-header"), "true");
+
+  // Disconnect cancels pending resize timer and removes all window listeners
+  navVisible = true;
+  env.dispatchWindowEvent("resize");
+  handle.disconnect();
+  assert.equal(env.getWindowListenerCount(), 0);
+  env.flushTimeouts();
+  assert.equal(mainHeader.getAttribute("data-goofy-header"), "true");
 });

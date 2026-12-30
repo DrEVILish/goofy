@@ -14,3 +14,7 @@
     padding-left: var(--goofy-traffic-lights-inset, 38px) !important;
     box-sizing: border-box !important;
 }
+
+:root:not(.goofy-fullscreen) [data-goofy-lightbox-control="true"] {
+    margin-left: var(--goofy-traffic-lights-inset, 38px) !important;
+}
