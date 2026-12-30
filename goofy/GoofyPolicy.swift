@@ -133,6 +133,12 @@ enum GoofyPolicy {
     nonisolated static let mainAuthRedirectPaths = [
         "/login", "/checkpoint", "/two_step_verification", "/recover",
     ]
+    nonisolated static let callDomains = [
+        "facebook.com", "messenger.com", "fbcdn.net", "fbsbx.com",
+    ]
+    nonisolated static let callPaths = [
+        "/groupcall", "/messages/call", "/call", "/videochat", "/rtc",
+    ]
     nonisolated static let externalSchemes: Set<String> = ["http", "https", "mailto", "tel"]
 
     nonisolated static func hostMatches(_ host: String?, domains: [String]) -> Bool {
@@ -183,6 +189,16 @@ enum GoofyPolicy {
 
     nonisolated static func isLoginPopupAllowed(_ url: URL) -> Bool {
         isHTTPS(url) && hostMatches(url.host, domains: loginDomains)
+    }
+
+    nonisolated static func isCallPopupURL(_ url: URL) -> Bool {
+        guard isHTTPS(url), hostMatches(url.host, domains: ["facebook.com", "messenger.com"]) else {
+            return false
+        }
+        let path = url.path.lowercased()
+        return callPaths.contains { callPath in
+            path == callPath || path.hasPrefix("\(callPath)/")
+        }
     }
 
     nonisolated static func mainNavigationDecision(
@@ -242,6 +258,31 @@ enum GoofyPolicy {
             ["https", "about", "blob", "data"].contains(scheme)
         {
             return .allow
+        }
+
+        return .cancel
+    }
+
+    nonisolated static func callNavigationDecision(
+        url: URL,
+        isMainFrame: Bool
+    ) -> LoginNavigationDecision {
+        if !isMainFrame {
+            return .allow
+        }
+
+        if isHTTPS(url) && hostMatches(url.host, domains: callDomains) {
+            return .allow
+        }
+
+        if let scheme = url.scheme?.lowercased(),
+            ["about", "blob", "data"].contains(scheme)
+        {
+            return .allow
+        }
+
+        if isAllowedExternalURL(url) {
+            return .openExternally
         }
 
         return .cancel

@@ -484,6 +484,7 @@ enum WebKitIntegrationTests {
         expectEqual(cam.deviceName, "camera", "camera deviceName")
         expectEqual(cam.settingsPane, "Camera", "camera settingsPane")
         expectTrue(cam.urlString.hasSuffix("Privacy_Camera"), "camera settings URL")
+        expectEqual(WebViewHelpers.permissionDeniedAlertInfo(for: [.video]), cam, "ViewController forwards to WebViewHelpers")
 
         let mic = ViewController.permissionDeniedAlertInfo(for: [.audio])
         expectEqual(mic.deviceName, "microphone", "mic deviceName")
@@ -833,6 +834,112 @@ enum WebKitIntegrationTests {
         window.close()
         _ = pumpUntil(timeout: 0.2) { false }
         expectEqual(completions, [false], "second close does not double-fire completion")
+    }
+
+    static func testCallWindowControllerLifecycle() {
+        var closedIDs1: [ObjectIdentifier] = []
+        let config1 = WKWebViewConfiguration()
+        config1.websiteDataStore = .nonPersistent()
+        let controller1 = CallWindowController(configuration: config1) { closed in
+            closedIDs1.append(ObjectIdentifier(closed))
+        }
+
+        expectTrue(controller1.isCallActive, "CallWindowController starts active")
+        expectEqual(controller1.webView.customUserAgent, WebViewHelpers.safariUserAgent, "call webView uses safariUserAgent")
+        expectTrue((controller1.webView.navigationDelegate as AnyObject?) === controller1, "call webView navigationDelegate set")
+        expectTrue((controller1.webView.uiDelegate as AnyObject?) === controller1, "call webView uiDelegate set")
+
+        let window1 = NSApplication.shared.windows.first { ($0.delegate as AnyObject?) === controller1 }
+        expectTrue(window1 != nil, "CallWindowController opens window")
+        guard let window1 else { return }
+        expectEqual(window1.title, "Goofy Call", "call window title is Goofy Call")
+        expectEqual(window1.minSize, NSSize(width: 480, height: 360), "call window minSize is 480x360")
+        expectTrue(window1.contentView === controller1.webView, "call window hosts controller webView")
+
+        controller1.webViewDidClose(controller1.webView)
+        expectTrue(!controller1.isCallActive, "isCallActive is false after webViewDidClose")
+        expectEqual(closedIDs1, [ObjectIdentifier(controller1)], "webViewDidClose fires onClose once with controller1")
+        expectTrue(controller1.webView.navigationDelegate == nil, "navigationDelegate cleared after webViewDidClose")
+        expectTrue(controller1.webView.uiDelegate == nil, "uiDelegate cleared after webViewDidClose")
+        expectTrue(window1.delegate == nil, "window.delegate cleared after webViewDidClose")
+
+        controller1.webViewDidClose(controller1.webView)
+        controller1.closeCall()
+        controller1.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window1))
+        expectEqual(closedIDs1.count, 1, "repeated close calls do not double-fire onClose")
+
+        var closedIDs2: [ObjectIdentifier] = []
+        let config2 = WKWebViewConfiguration()
+        config2.websiteDataStore = .nonPersistent()
+        let controller2 = CallWindowController(configuration: config2) { closed in
+            closedIDs2.append(ObjectIdentifier(closed))
+        }
+
+        let window2 = NSApplication.shared.windows.first { ($0.delegate as AnyObject?) === controller2 }
+        expectTrue(window2 != nil, "second CallWindowController opens window")
+        guard let window2 else { return }
+
+        window2.close()
+        _ = pumpUntil(timeout: 0.3) { !closedIDs2.isEmpty }
+        expectTrue(!controller2.isCallActive, "isCallActive is false after windowWillClose")
+        expectEqual(closedIDs2, [ObjectIdentifier(controller2)], "window close fires onClose once with controller2")
+        expectTrue(controller2.webView.navigationDelegate == nil, "navigationDelegate cleared after window close")
+        expectTrue(controller2.webView.uiDelegate == nil, "uiDelegate cleared after window close")
+        expectTrue(window2.delegate == nil, "window.delegate cleared after window close")
+
+        window2.close()
+        controller2.closeCall()
+        _ = pumpUntil(timeout: 0.2) { false }
+        expectEqual(closedIDs2.count, 1, "second window close does not double-fire onClose")
+    }
+
+    static func testCallWindowControllerDefersReload() {
+        var callControllers: [CallWindowController] = []
+        var reloadedReasons: [String] = []
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem)] = []
+
+        let reloadController = ReloadController(
+            isLoginActive: { false },
+            isAppActive: { false },
+            isInActiveCall: { callControllers.contains(where: { $0.isCallActive }) },
+            hasLoadedURL: { true },
+            onReload: { reason in reloadedReasons.append(reason) },
+            scheduleAfter: { delay, work in
+                let item = DispatchWorkItem(block: work)
+                scheduled.append((delay, item))
+                return item
+            }
+        )
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let callController = CallWindowController(configuration: config) { closed in
+            callControllers.removeAll { $0 === closed }
+        }
+        callControllers.append(callController)
+
+        reloadController.handleTimerFired()
+        expectTrue(reloadController.reloadPending, "active call window defers timer reload")
+        expectEqual(reloadedReasons.count, 0, "timer reload does not fire while call window is active")
+
+        reloadController.handleSystemDidWake()
+        expectEqual(scheduled.count, 1, "wake schedules a reload work item")
+        scheduled.last?.item.perform()
+        expectEqual(reloadedReasons.count, 0, "wake reload is deferred while call window is active")
+        expectTrue(reloadController.reloadPending, "deferred wake reload sets reloadPending")
+
+        reloadController.handleApplicationDidResignActive()
+        expectEqual(reloadedReasons.count, 0, "resignActive does not reload while call window is active")
+
+        callController.closeCall()
+        expectTrue(!callController.isCallActive, "call window is inactive after closeCall")
+        expectEqual(callControllers.count, 0, "onClose removes closed call window from tracking array")
+
+        reloadController.handleApplicationDidResignActive()
+        expectEqual(reloadedReasons, ["deferred-background"], "resignActive flushes deferred reload after call closes")
+        expectTrue(!reloadController.reloadPending, "reloadPending cleared after deferred reload flushes")
+
+        reloadController.stop()
     }
 
     static func testWebViewEndToEnd(repoDir: URL) {
@@ -1783,6 +1890,8 @@ enum WebKitIntegrationTests {
         testNotificationsWhenActiveMenuValidation()
         testPrepareDownloadDestination(repoDir: repoURL)
         testSafariLoginControllerCloseCleanup()
+        testCallWindowControllerLifecycle()
+        testCallWindowControllerDefersReload()
         testWebViewEndToEnd(repoDir: repoURL)
         testLightboxAndNarrowLayoutGeometry(repoDir: repoURL)
 

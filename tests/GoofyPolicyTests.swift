@@ -1059,6 +1059,150 @@ enum GoofyPolicyTests {
             "active visible other thread shown when showWhenActive is true"
         )
 
+        // isCallPopupURL
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/groupcall")), true, "facebook /groupcall allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/groupcall/")), true, "facebook /groupcall/ allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/groupcall/ROOM:123/?has_video=true")), true, "facebook /groupcall room allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.messenger.com/groupcall/ROOM:456")), true, "messenger /groupcall allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/messages/call")), true, "facebook /messages/call allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/messages/call/123")), true, "facebook /messages/call/123 allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.messenger.com/messages/call/123")), true, "messenger /messages/call/123 allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/call/123")), true, "facebook /call/123 allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.messenger.com/call/123")), true, "messenger /call/123 allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/videochat")), true, "facebook /videochat allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.messenger.com/videochat/room1")), true, "messenger /videochat/room1 allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/rtc")), true, "facebook /rtc allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.messenger.com/rtc/session")), true, "messenger /rtc/session allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("HTTPS://WWW.FACEBOOK.COM/GROUPCALL/room")), true, "uppercase facebook /GROUPCALL allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.messenger.com/VideoChat/room")), true, "mixed-case messenger /VideoChat allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/Messages/Call/42")), true, "mixed-case facebook /Messages/Call allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/RTC/123")), true, "uppercase /RTC allowed")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("http://www.facebook.com/groupcall/123")), false, "http facebook call rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("http://www.messenger.com/call/123")), false, "http messenger call rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/calling-page")), false, "/calling-page rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/calling-help")), false, "/calling-help rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/groupcalls/123")), false, "/groupcalls rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/messages/calling")), false, "/messages/calling rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.messenger.com/videochatting")), false, "/videochatting rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/rtcsession")), false, "/rtcsession rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/messages/")), false, "/messages/ not call popup")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/messages/t/123")), false, "/messages/t/123 not call popup")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://www.facebook.com/")), false, "facebook root not call popup")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://example.com/groupcall/123")), false, "external domain call rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://facebook.com.evil.com/groupcall/123")), false, "facebook suffix spoof rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://evilfacebook.com/call/123")), false, "facebook prefix spoof rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://messenger.com.evil.com/videochat/123")), false, "messenger suffix spoof rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("https://scontent.fbcdn.net/call/123")), false, "fbcdn not call popup host")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("file:///groupcall/123")), false, "file scheme rejected")
+        expectEqual(GoofyPolicy.isCallPopupURL(url("about:blank")), false, "about:blank not call popup")
+
+        // callNavigationDecision
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("https://example.com/embed"), isMainFrame: false),
+            .allow,
+            "call subframe external https allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("about:blank"), isMainFrame: false),
+            .allow,
+            "call subframe about:blank allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("file:///etc/passwd"), isMainFrame: false),
+            .allow,
+            "call subframe non-main-frame allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("https://www.facebook.com/groupcall/123"), isMainFrame: true),
+            .allow,
+            "call main frame facebook https allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("https://www.messenger.com/call/123"), isMainFrame: true),
+            .allow,
+            "call main frame messenger https allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("https://scontent.fbcdn.net/asset.js"), isMainFrame: true),
+            .allow,
+            "call main frame fbcdn https allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("https://cdn.fbsbx.com/asset"), isMainFrame: true),
+            .allow,
+            "call main frame fbsbx https allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("about:blank"), isMainFrame: true),
+            .allow,
+            "call main frame about:blank allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("ABOUT:blank"), isMainFrame: true),
+            .allow,
+            "call main frame uppercase ABOUT:blank allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("blob:https://www.facebook.com/123"), isMainFrame: true),
+            .allow,
+            "call main frame blob allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("data:text/plain,hi"), isMainFrame: true),
+            .allow,
+            "call main frame data allowed"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("https://example.com/article"), isMainFrame: true),
+            .openExternally,
+            "call main frame external https opens externally"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("https://accountkit.com/v1"), isMainFrame: true),
+            .openExternally,
+            "call main frame accountkit opens externally"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("https://facebook.com.evil.com/groupcall/1"), isMainFrame: true),
+            .openExternally,
+            "call main frame spoofed domain opens externally"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("http://www.facebook.com/groupcall/1"), isMainFrame: true),
+            .openExternally,
+            "call main frame http facebook opens externally"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("mailto:support@example.com"), isMainFrame: true),
+            .openExternally,
+            "call main frame mailto opens externally"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("tel:+15551234567"), isMainFrame: true),
+            .openExternally,
+            "call main frame tel opens externally"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("file:///etc/passwd"), isMainFrame: true),
+            .cancel,
+            "call main frame file cancelled"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("javascript:alert(1)"), isMainFrame: true),
+            .cancel,
+            "call main frame javascript cancelled"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("smb://server/share"), isMainFrame: true),
+            .cancel,
+            "call main frame smb cancelled"
+        )
+        expectEqual(
+            GoofyPolicy.callNavigationDecision(url: url("shortcuts://run-shortcut?name=x"), isMainFrame: true),
+            .cancel,
+            "call main frame shortcuts cancelled"
+        )
+
         print("GoofyPolicyTests: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)

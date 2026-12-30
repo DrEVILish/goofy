@@ -2,9 +2,10 @@
 //  WebViewHelpers.swift
 //  goofy
 //
-//  Shared WKWebView helpers for ViewController and SafariLoginController.
+//  Shared WKWebView helpers for ViewController, SafariLoginController, and CallWindowController.
 //
 
+import AVFoundation
 import Cocoa
 import os
 import WebKit
@@ -52,6 +53,135 @@ enum WebViewHelpers {
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Cancel")
         completionHandler(alert.runModal() == .alertFirstButtonReturn)
+    }
+
+    struct PermissionDeniedAlertInfo: Equatable {
+        let deviceName: String
+        let settingsPane: String?
+        let urlString: String
+    }
+
+    static func permissionDeniedAlertInfo(for deniedTypes: [AVMediaType])
+        -> PermissionDeniedAlertInfo
+    {
+        let needsCamera = deniedTypes.contains(.video)
+        let needsMicrophone = deniedTypes.contains(.audio)
+
+        if needsCamera && needsMicrophone {
+            return PermissionDeniedAlertInfo(
+                deviceName: "camera and microphone",
+                settingsPane: "Camera and Microphone",
+                urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+            )
+        } else if needsMicrophone {
+            return PermissionDeniedAlertInfo(
+                deviceName: "microphone",
+                settingsPane: "Microphone",
+                urlString:
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            )
+        } else if needsCamera {
+            return PermissionDeniedAlertInfo(
+                deviceName: "camera",
+                settingsPane: "Camera",
+                urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+            )
+        } else {
+            return PermissionDeniedAlertInfo(
+                deviceName: "media device",
+                settingsPane: nil,
+                urlString: "x-apple.systempreferences:com.apple.preference.security"
+            )
+        }
+    }
+
+    static func requestMediaPermissions(for mediaTypes: [AVMediaType]) async -> [AVMediaType] {
+        var deniedTypes: [AVMediaType] = []
+
+        for mediaType in mediaTypes {
+            let status = AVCaptureDevice.authorizationStatus(for: mediaType)
+            switch status {
+            case .authorized:
+                break
+            case .notDetermined:
+                let granted = await AVCaptureDevice.requestAccess(for: mediaType)
+                if !granted {
+                    deniedTypes.append(mediaType)
+                }
+            case .denied, .restricted:
+                deniedTypes.append(mediaType)
+            @unknown default:
+                deniedTypes.append(mediaType)
+            }
+        }
+
+        return deniedTypes
+    }
+
+    static func showPermissionDeniedAlert(for deniedTypes: [AVMediaType]) {
+        let info = permissionDeniedAlertInfo(for: deniedTypes)
+        let alert = NSAlert()
+
+        alert.messageText = "\(info.deviceName.capitalized) Access Required"
+        if let settingsPane = info.settingsPane {
+            alert.informativeText =
+                "Goofy needs \(info.deviceName) access for calls. Please enable it in System Settings > Privacy & Security > \(settingsPane)."
+        } else {
+            alert.informativeText =
+                "Goofy needs \(info.deviceName) access for calls. Please enable it in System Settings > Privacy & Security."
+        }
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Open System Settings")
+        alert.addButton(withTitle: "Cancel")
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            if let url = URL(string: info.urlString) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    static func handleMediaCapturePermission(
+        origin: WKSecurityOrigin,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        // Only allow HTTPS origins on messenger.com and facebook.com
+        guard GoofyPolicy.isAllowedMediaCaptureOrigin(protocol: origin.protocol, host: origin.host)
+        else {
+            decisionHandler(.deny)
+            return
+        }
+
+        // Determine which media types are being requested
+        let mediaTypes: [AVMediaType] = {
+            switch type {
+            case .camera:
+                return [.video]
+            case .microphone:
+                return [.audio]
+            case .cameraAndMicrophone:
+                return [.video, .audio]
+            @unknown default:
+                return []
+            }
+        }()
+
+        guard !mediaTypes.isEmpty else {
+            decisionHandler(.deny)
+            return
+        }
+
+        // Check and request permissions sequentially on the main actor to avoid races
+        Task { @MainActor in
+            let deniedTypes = await Self.requestMediaPermissions(for: mediaTypes)
+            if deniedTypes.isEmpty {
+                decisionHandler(.grant)
+            } else {
+                decisionHandler(.deny)
+                Self.showPermissionDeniedAlert(for: deniedTypes)
+            }
+        }
     }
 }
 

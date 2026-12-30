@@ -86,9 +86,12 @@ class ViewController: NSViewController {
     private var windowConfigured = false
     private var isAuthenticated = false
     private var safariLoginController: SafariLoginController?
+    private var callWindowControllers: [CallWindowController] = []
 
     private var isInActiveCall: Bool {
-        webView.cameraCaptureState != .none || webView.microphoneCaptureState != .none
+        webView.cameraCaptureState != .none
+            || webView.microphoneCaptureState != .none
+            || callWindowControllers.contains(where: { $0.isCallActive })
     }
 
     // MARK: - Lifecycle
@@ -124,6 +127,7 @@ class ViewController: NSViewController {
     private func setupWebView() {
         let configuration = WKWebViewConfiguration()
         configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        configuration.mediaTypesRequiringUserActionForPlayback = []
 
         let userContentController = WKUserContentController()
 
@@ -286,6 +290,11 @@ class ViewController: NSViewController {
 
     @IBAction func logOut(_ sender: Any?) {
         reloadController?.cancelPending()
+        let activeCalls = callWindowControllers
+        callWindowControllers.removeAll()
+        for controller in activeCalls {
+            controller.closeCall()
+        }
         isAuthenticated = false
         updateBadge(count: 0)
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
@@ -578,20 +587,29 @@ extension ViewController: WKUIDelegate {
         }
     }
 
-    // Handle new window requests (target="_blank" links)
+    // Handle new window requests (target="_blank" links and call popups)
     func webView(
         _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            if url.scheme?.lowercased() == "blob" {
-                // Load in current webview so decidePolicyFor can handle it as .download
-                webView.load(navigationAction.request)
-            } else {
-                WebViewHelpers.openExternalURL(url)
-            }
+        guard let url = navigationAction.request.url else {
+            return nil
         }
-        return nil
+        if url.scheme?.lowercased() == "blob" {
+            // Load in current webview so decidePolicyFor can handle it as .download
+            webView.load(navigationAction.request)
+            return nil
+        } else if GoofyPolicy.isCallPopupURL(url) {
+            let controller = CallWindowController(configuration: configuration) {
+                [weak self] closed in
+                self?.callWindowControllers.removeAll { $0 === closed }
+            }
+            callWindowControllers.append(controller)
+            return controller.webView
+        } else {
+            WebViewHelpers.openExternalURL(url)
+            return nil
+        }
     }
 
     // Handle camera/microphone permission requests
@@ -602,128 +620,16 @@ extension ViewController: WKUIDelegate {
         type: WKMediaCaptureType,
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
-        // Only allow HTTPS origins on messenger.com and facebook.com
-        guard GoofyPolicy.isAllowedMediaCaptureOrigin(protocol: origin.protocol, host: origin.host)
-        else {
-            decisionHandler(.deny)
-            return
-        }
-
-        // Determine which media types are being requested
-        let mediaTypes: [AVMediaType] = {
-            switch type {
-            case .camera:
-                return [.video]
-            case .microphone:
-                return [.audio]
-            case .cameraAndMicrophone:
-                return [.video, .audio]
-            @unknown default:
-                return []
-            }
-        }()
-
-        guard !mediaTypes.isEmpty else {
-            decisionHandler(.deny)
-            return
-        }
-
-        // Check and request permissions sequentially on the main actor to avoid races
-        Task { @MainActor in
-            let deniedTypes = await self.requestMediaPermissions(for: mediaTypes)
-            if deniedTypes.isEmpty {
-                decisionHandler(.grant)
-            } else {
-                decisionHandler(.deny)
-                self.showPermissionDeniedAlert(for: deniedTypes)
-            }
-        }
+        WebViewHelpers.handleMediaCapturePermission(
+            origin: origin, type: type, decisionHandler: decisionHandler)
     }
 
-    private func requestMediaPermissions(for mediaTypes: [AVMediaType]) async -> [AVMediaType] {
-        var deniedTypes: [AVMediaType] = []
-
-        for mediaType in mediaTypes {
-            let status = AVCaptureDevice.authorizationStatus(for: mediaType)
-            switch status {
-            case .authorized:
-                break
-            case .notDetermined:
-                let granted = await AVCaptureDevice.requestAccess(for: mediaType)
-                if !granted {
-                    deniedTypes.append(mediaType)
-                }
-            case .denied, .restricted:
-                deniedTypes.append(mediaType)
-            @unknown default:
-                deniedTypes.append(mediaType)
-            }
-        }
-
-        return deniedTypes
-    }
-
-    struct PermissionDeniedAlertInfo: Equatable {
-        let deviceName: String
-        let settingsPane: String?
-        let urlString: String
-    }
+    typealias PermissionDeniedAlertInfo = WebViewHelpers.PermissionDeniedAlertInfo
 
     static func permissionDeniedAlertInfo(for deniedTypes: [AVMediaType])
         -> PermissionDeniedAlertInfo
     {
-        let needsCamera = deniedTypes.contains(.video)
-        let needsMicrophone = deniedTypes.contains(.audio)
-
-        if needsCamera && needsMicrophone {
-            return PermissionDeniedAlertInfo(
-                deviceName: "camera and microphone",
-                settingsPane: "Camera and Microphone",
-                urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
-            )
-        } else if needsMicrophone {
-            return PermissionDeniedAlertInfo(
-                deviceName: "microphone",
-                settingsPane: "Microphone",
-                urlString:
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-            )
-        } else if needsCamera {
-            return PermissionDeniedAlertInfo(
-                deviceName: "camera",
-                settingsPane: "Camera",
-                urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
-            )
-        } else {
-            return PermissionDeniedAlertInfo(
-                deviceName: "media device",
-                settingsPane: nil,
-                urlString: "x-apple.systempreferences:com.apple.preference.security"
-            )
-        }
-    }
-
-    private func showPermissionDeniedAlert(for deniedTypes: [AVMediaType]) {
-        let info = Self.permissionDeniedAlertInfo(for: deniedTypes)
-        let alert = NSAlert()
-
-        alert.messageText = "\(info.deviceName.capitalized) Access Required"
-        if let settingsPane = info.settingsPane {
-            alert.informativeText =
-                "Goofy needs \(info.deviceName) access for calls. Please enable it in System Settings > Privacy & Security > \(settingsPane)."
-        } else {
-            alert.informativeText =
-                "Goofy needs \(info.deviceName) access for calls. Please enable it in System Settings > Privacy & Security."
-        }
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Open System Settings")
-        alert.addButton(withTitle: "Cancel")
-
-        if alert.runModal() == .alertFirstButtonReturn {
-            if let url = URL(string: info.urlString) {
-                NSWorkspace.shared.open(url)
-            }
-        }
+        WebViewHelpers.permissionDeniedAlertInfo(for: deniedTypes)
     }
 }
 
