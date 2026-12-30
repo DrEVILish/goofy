@@ -214,6 +214,23 @@ class ViewController: NSViewController {
                 } else {
                     self.loadMessenger()
                 }
+            },
+            checkHasUnsentDraft: { [weak self] completion in
+                guard let webView = self?.webView else {
+                    completion(false)
+                    return
+                }
+                webView.evaluateJavaScript(
+                    "Boolean(window.__GOOFY && window.__GOOFY.hasUnsentDraft());",
+                    in: nil,
+                    in: .defaultClient
+                ) { result in
+                    if case .success(let value) = result, let hasDraft = value as? Bool {
+                        completion(hasDraft)
+                    } else {
+                        completion(false)
+                    }
+                }
             }
         )
     }

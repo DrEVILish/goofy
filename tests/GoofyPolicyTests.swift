@@ -1203,6 +1203,17 @@ enum GoofyPolicyTests {
             "call main frame shortcuts cancelled"
         )
 
+        // resignActiveReloadGraceDelay & shouldCheckUnsentDraftBeforeReload
+        expectEqual(GoofyPolicy.resignActiveReloadGraceDelay, 60.0, "resignActiveReloadGraceDelay is 60s")
+        expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: "timer"), true, "timer checks unsent draft")
+        expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: "deferred-background"), true, "deferred-background checks unsent draft")
+        expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: "manual"), false, "manual bypasses draft check")
+        expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: "wake"), false, "wake bypasses draft check")
+        expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: "network-restored"), false, "network-restored bypasses draft check")
+        expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: "retry-0"), false, "retry-0 bypasses draft check")
+        expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: "process-terminated-0"), false, "process-terminated-0 bypasses draft check")
+        expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: ""), false, "empty reason bypasses draft check")
+
         print("GoofyPolicyTests: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)

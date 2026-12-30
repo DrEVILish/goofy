@@ -18,15 +18,21 @@ final class ReloadController {
     private let hasLoadedURL: () -> Bool
     private let onReload: (_ reason: String) -> Void
     private let scheduleAfter: (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem
+    private let resignActiveGraceDelay: TimeInterval
+    private let checkHasUnsentDraft: ((@escaping (Bool) -> Void) -> Void)?
+    private let memoryFootprintMB: () -> Double?
 
     private(set) var reloadPending = false
     private(set) var lastLoadFailed = false
     private(set) var retryAttempts = 0
     private(set) var processRecoveryAttempts = 0
     private(set) var wasNetworkConnected = true
+    private var resignGraceGeneration: UInt64 = 0
+    private var draftCheckGeneration: UInt64 = 0
 
     nonisolated(unsafe) private var reloadTimer: Timer?
     nonisolated(unsafe) private var pendingReloadWorkItem: DispatchWorkItem?
+    nonisolated(unsafe) private var resignGraceWorkItem: DispatchWorkItem?
     nonisolated(unsafe) private var networkMonitor: NWPathMonitor?
 
     init(
@@ -36,7 +42,10 @@ final class ReloadController {
         hasLoadedURL: @escaping () -> Bool,
         onReload: @escaping (_ reason: String) -> Void,
         scheduleAfter: ((_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem)? =
-            nil
+            nil,
+        resignActiveGraceDelay: TimeInterval = GoofyPolicy.resignActiveReloadGraceDelay,
+        checkHasUnsentDraft: ((@escaping (Bool) -> Void) -> Void)? = nil,
+        memoryFootprintMB: @escaping () -> Double? = { WebViewHelpers.currentMemoryFootprintMB() }
     ) {
         self.isLoginActive = isLoginActive
         self.isAppActive = isAppActive
@@ -49,11 +58,15 @@ final class ReloadController {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
                 return item
             }
+        self.resignActiveGraceDelay = resignActiveGraceDelay
+        self.checkHasUnsentDraft = checkHasUnsentDraft
+        self.memoryFootprintMB = memoryFootprintMB
     }
 
     deinit {
         reloadTimer?.invalidate()
         pendingReloadWorkItem?.cancel()
+        resignGraceWorkItem?.cancel()
         networkMonitor?.cancel()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -64,6 +77,12 @@ final class ReloadController {
             self,
             selector: #selector(applicationDidResignActiveNotification(_:)),
             name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(applicationDidBecomeActiveNotification(_:)),
+            name: NSApplication.didBecomeActiveNotification,
             object: nil
         )
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -91,6 +110,8 @@ final class ReloadController {
         }
         monitor.start(queue: DispatchQueue(label: "NetworkMonitor"))
         networkMonitor = monitor
+        let mem = memoryLogSuffix()
+        WebViewHelpers.logger.info("ReloadController started\(mem, privacy: .public)")
     }
 
     func stop() {
@@ -98,6 +119,8 @@ final class ReloadController {
         reloadTimer = nil
         pendingReloadWorkItem?.cancel()
         pendingReloadWorkItem = nil
+        cancelResignGraceReload()
+        draftCheckGeneration &+= 1
         networkMonitor?.cancel()
         networkMonitor = nil
         NotificationCenter.default.removeObserver(self)
@@ -107,6 +130,8 @@ final class ReloadController {
     func cancelPending() {
         pendingReloadWorkItem?.cancel()
         pendingReloadWorkItem = nil
+        cancelResignGraceReload()
+        draftCheckGeneration &+= 1
         reloadPending = false
     }
 
@@ -123,6 +148,8 @@ final class ReloadController {
         processRecoveryAttempts = 0
         pendingReloadWorkItem?.cancel()
         pendingReloadWorkItem = nil
+        cancelResignGraceReload()
+        draftCheckGeneration &+= 1
     }
 
     func didFailNavigation(_ error: Error) {
@@ -145,15 +172,17 @@ final class ReloadController {
     }
 
     func handleWebContentProcessTerminated() {
+        let mem = memoryLogSuffix()
         guard let delay = GoofyPolicy.processRecoveryDelay(attempt: processRecoveryAttempts) else {
             WebViewHelpers.logger.error(
-                "WebContent process terminated repeatedly; stopping automatic recovery")
+                "WebContent process terminated repeatedly; stopping automatic recovery\(mem, privacy: .public)"
+            )
             return
         }
         let attempt = processRecoveryAttempts
         processRecoveryAttempts += 1
         WebViewHelpers.logger.error(
-            "WebContent process terminated; scheduling recovery \(attempt, privacy: .public) in \(delay, privacy: .public)s"
+            "WebContent process terminated; scheduling recovery \(attempt, privacy: .public) in \(delay, privacy: .public)s\(mem, privacy: .public)"
         )
         scheduleReload(after: delay, reason: "process-terminated-\(attempt)")
     }
@@ -190,9 +219,27 @@ final class ReloadController {
     }
 
     func handleApplicationDidResignActive() {
-        if reloadPending && !isInActiveCall() {
-            performReload(reason: "deferred-background", bypassGuards: false)
+        guard reloadPending && !isInActiveCall() else { return }
+        cancelResignGraceReload()
+        let generation = resignGraceGeneration
+        resignGraceWorkItem = scheduleAfter(resignActiveGraceDelay) { [weak self] in
+            guard let self, self.resignGraceGeneration == generation else { return }
+            self.resignGraceWorkItem = nil
+            guard self.reloadPending && !self.isAppActive() && !self.isInActiveCall() else {
+                return
+            }
+            self.performReload(reason: "deferred-background", bypassGuards: false)
         }
+    }
+
+    func handleApplicationDidBecomeActive() {
+        cancelResignGraceReload()
+    }
+
+    private func cancelResignGraceReload() {
+        resignGraceWorkItem?.cancel()
+        resignGraceWorkItem = nil
+        resignGraceGeneration &+= 1
     }
 
     private func scheduleReload(after delay: TimeInterval, reason: String) {
@@ -212,12 +259,75 @@ final class ReloadController {
                 )
                 return
             }
+            if GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: reason),
+                let checkHasUnsentDraft
+            {
+                draftCheckGeneration &+= 1
+                let generation = draftCheckGeneration
+                checkHasUnsentDraft { [weak self] hasDraft in
+                    if Thread.isMainThread {
+                        self?.finishDraftCheckedReload(
+                            reason: reason, hasDraft: hasDraft, generation: generation)
+                    } else {
+                        DispatchQueue.main.async {
+                            self?.finishDraftCheckedReload(
+                                reason: reason, hasDraft: hasDraft, generation: generation)
+                        }
+                    }
+                }
+                return
+            }
         }
+        executeReload(reason: reason)
+    }
+
+    private func finishDraftCheckedReload(
+        reason: String, hasDraft: Bool, generation: UInt64
+    ) {
+        guard draftCheckGeneration == generation else { return }
+        if hasDraft {
+            reloadPending = true
+            let mem = memoryLogSuffix()
+            WebViewHelpers.logger.info(
+                "Reload deferred due to unsent draft (reason=\(reason, privacy: .public))\(mem, privacy: .public)"
+            )
+            return
+        }
+        guard !isLoginActive() else { return }
+        if isInActiveCall() {
+            reloadPending = true
+            WebViewHelpers.logger.info(
+                "Reload deferred during active call (reason=\(reason, privacy: .public))"
+            )
+            return
+        }
+        if isAppActive() {
+            reloadPending = true
+            WebViewHelpers.logger.info(
+                "Reload deferred because app became active (reason=\(reason, privacy: .public))"
+            )
+            return
+        }
+        executeReload(reason: reason)
+    }
+
+    private func executeReload(reason: String) {
         pendingReloadWorkItem?.cancel()
         pendingReloadWorkItem = nil
+        cancelResignGraceReload()
+        draftCheckGeneration &+= 1
         reloadPending = false
         onReload(reason)
-        WebViewHelpers.logger.info("Reload performed (\(reason, privacy: .public))")
+        let mem = memoryLogSuffix()
+        WebViewHelpers.logger.info(
+            "Reload performed (\(reason, privacy: .public))\(mem, privacy: .public)")
+    }
+
+    private func memoryLogSuffix() -> String {
+        guard let mb = memoryFootprintMB(), mb.isFinite, mb > 0 else {
+            return ""
+        }
+        return String(format: " mem=%.1fMB", mb)
     }
 
     @objc private func systemDidWakeNotification(_ notification: Notification) {
@@ -226,5 +336,9 @@ final class ReloadController {
 
     @objc private func applicationDidResignActiveNotification(_ notification: Notification) {
         handleApplicationDidResignActive()
+    }
+
+    @objc private func applicationDidBecomeActiveNotification(_ notification: Notification) {
+        handleApplicationDidBecomeActive()
     }
 }

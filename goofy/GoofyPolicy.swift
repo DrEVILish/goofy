@@ -330,6 +330,12 @@ enum GoofyPolicy {
         isAppActive || isInActiveCall
     }
 
+    nonisolated static let resignActiveReloadGraceDelay: TimeInterval = 60.0
+
+    nonisolated static func shouldCheckUnsentDraftBeforeReload(reason: String) -> Bool {
+        reason == "timer" || reason == "deferred-background"
+    }
+
     nonisolated static func shouldReloadCurrentURLInPlace(_ url: URL?) -> Bool {
         guard let url, isHTTPS(url), hostMatches(url.host, domains: ["facebook.com"]) else {
             return false

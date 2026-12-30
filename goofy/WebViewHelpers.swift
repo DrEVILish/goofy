@@ -7,11 +7,25 @@
 
 import AVFoundation
 import Cocoa
+import Darwin
 import os
 import WebKit
 
 enum WebViewHelpers {
     static let logger = Logger(subsystem: "cc.buechele.Goofy", category: "app")
+
+    static func currentMemoryFootprintMB() -> Double? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { infoPtr in
+            infoPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return Double(info.phys_footprint) / (1024.0 * 1024.0)
+    }
 
     static var safariUserAgent: String {
         let osVersion = ProcessInfo.processInfo.operatingSystemVersion

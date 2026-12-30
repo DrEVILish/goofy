@@ -2412,3 +2412,117 @@ test("observeSidebarHeader registers debounced resize listener and cleans up on 
   env.flushTimeouts();
   assert.equal(mainHeader.getAttribute("data-goofy-header"), "true");
 });
+
+test("hasUnsentDraft detects non-whitespace text in visible composers only", () => {
+  const selector =
+    '[role="main"] [role="textbox"][contenteditable="true"], [role="main"] textarea';
+
+  let composers = [];
+  const styles = new Map();
+  const env = createFakeEnvironment({
+    allElements: {
+      get [selector]() {
+        return composers;
+      },
+    },
+    computedStyles: styles,
+  });
+
+  const makeComposer = ({
+    tagName = "DIV",
+    textContent = "",
+    value = "",
+    rect = { width: 200, height: 24 },
+    style = { display: "block", visibility: "visible" },
+    hiddenAncestor = false,
+  } = {}) => {
+    const el = {
+      tagName,
+      textContent,
+      value,
+      closest: (sel) => (hiddenAncestor && sel === "[hidden]" ? {} : null),
+      getBoundingClientRect: () => rect,
+    };
+    styles.set(el, style);
+    return el;
+  };
+
+  // No composer present
+  assert.equal(env.goofy.hasUnsentDraft(), false);
+
+  // Empty Lexical paragraph (<p><br></p> has empty textContent) and whitespace-only content
+  composers = [makeComposer({ textContent: "" }), makeComposer({ textContent: "  \n\t " })];
+  assert.equal(env.goofy.hasUnsentDraft(), false);
+
+  // Visible contenteditable with typed text
+  composers = [makeComposer({ textContent: "Hello" })];
+  assert.equal(env.goofy.hasUnsentDraft(), true);
+
+  // Hidden composers (display: none, 0x0 rect, [hidden] ancestor) with text are ignored
+  composers = [
+    makeComposer({ textContent: "draft 1", style: { display: "none", visibility: "visible" } }),
+    makeComposer({ textContent: "draft 2", rect: { width: 0, height: 0 } }),
+    makeComposer({ textContent: "draft 3", hiddenAncestor: true }),
+    makeComposer({ tagName: "TEXTAREA", value: "draft 4", style: { display: "none" } }),
+  ];
+  assert.equal(env.goofy.hasUnsentDraft(), false);
+
+  // Visible textarea with whitespace-only vs non-whitespace value
+  composers = [makeComposer({ tagName: "TEXTAREA", value: "   \n " })];
+  assert.equal(env.goofy.hasUnsentDraft(), false);
+
+  composers = [makeComposer({ tagName: "TEXTAREA", value: "  draft text " })];
+  assert.equal(env.goofy.hasUnsentDraft(), true);
+});
+
+test("checkForNewMessages prunes threadSnapshots beyond MAX_THREAD_SNAPSHOTS while keeping current threads", () => {
+  const env = createFakeEnvironment({ threads: [] });
+  assert.equal(env.goofy.MAX_THREAD_SNAPSHOTS, 500);
+
+  // Empty initial run (threadSnapshots === null) never crashes
+  assert.doesNotThrow(() => env.goofy.checkForNewMessages());
+  assert.equal(env.goofy.threadSnapshots, null);
+
+  // Seed 500 threads (/messages/t/0 .. /messages/t/499)
+  const initialThreads = Array.from({ length: 500 }, (_, i) => ({
+    href: `/messages/t/${i}`,
+    name: `User ${i}`,
+    snippet: `msg ${i}`,
+    unread: false,
+  }));
+  env.setThreads(initialThreads);
+  env.goofy.checkForNewMessages();
+  assert.equal(env.goofy.threadSnapshots.size, 500);
+
+  // Visible batch retains oldest-inserted /messages/t/0 and adds 10 new threads
+  const nextThreads = [
+    { href: "/messages/t/0", name: "User 0", snippet: "still here", unread: false },
+    ...Array.from({ length: 10 }, (_, i) => ({
+      href: `/messages/t/${500 + i}`,
+      name: `User ${500 + i}`,
+      snippet: `new ${500 + i}`,
+      unread: false,
+    })),
+  ];
+  env.setThreads(nextThreads);
+  env.goofy.checkForNewMessages();
+
+  assert.equal(env.goofy.threadSnapshots.size, 500);
+  assert.equal(env.goofy.threadSnapshots.has("/messages/t/0"), true);
+  for (let i = 1; i <= 10; i += 1) {
+    assert.equal(env.goofy.threadSnapshots.has(`/messages/t/${i}`), false);
+  }
+  assert.equal(env.goofy.threadSnapshots.has("/messages/t/11"), true);
+  for (let i = 500; i < 510; i += 1) {
+    assert.equal(env.goofy.threadSnapshots.has(`/messages/t/${i}`), true);
+  }
+
+  // Empty visible thread list when threadSnapshots exceeds MAX_THREAD_SNAPSHOTS prunes cleanly
+  env.goofy.threadSnapshots.set("/messages/t/extra", { threadKey: "/messages/t/extra", snippet: "" });
+  assert.equal(env.goofy.threadSnapshots.size, 501);
+  env.setThreads([]);
+  assert.doesNotThrow(() => env.goofy.checkForNewMessages());
+  assert.equal(env.goofy.threadSnapshots.size, 500);
+  assert.equal(env.goofy.threadSnapshots.has("/messages/t/0"), false);
+  assert.equal(env.goofy.threadSnapshots.has("/messages/t/extra"), true);
+});

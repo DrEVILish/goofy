@@ -382,20 +382,30 @@ enum WebKitIntegrationTests {
         expectTrue(!controller.lastLoadFailed, "didFinishNavigation clears lastLoadFailed")
         expectTrue(scheduled.last?.item.isCancelled == true, "didFinishNavigation cancels pending retry")
 
-        // Active app defers timer reload, resignActive flushes only when not on a call
+        // Active app defers timer reload, resignActive schedules grace-delayed flush only when not on a call
+        scheduled.removeAll()
         appActive = true
         inActiveCall = false
         controller.handleTimerFired()
         expectTrue(controller.reloadPending, "active app defers timer reload")
         expectEqual(reloadedReasons.count, 0, "deferred timer does not reload immediately")
 
+        appActive = false
         inActiveCall = true
         controller.handleApplicationDidResignActive()
+        expectEqual(scheduled.count, 0, "active call blocks scheduling deferred background reload")
         expectEqual(reloadedReasons.count, 0, "active call blocks deferred background reload")
 
         inActiveCall = false
         controller.handleApplicationDidResignActive()
-        expectEqual(reloadedReasons, ["deferred-background"], "resignActive flushes deferred reload when idle")
+        expectEqual(
+            scheduled.map(\.delay),
+            [GoofyPolicy.resignActiveReloadGraceDelay],
+            "resignActive schedules grace-delayed reload when idle"
+        )
+        expectEqual(reloadedReasons.count, 0, "resignActive does not reload immediately")
+        scheduled.last?.item.perform()
+        expectEqual(reloadedReasons, ["deferred-background"], "resignActive flushes deferred reload after grace delay")
         expectTrue(!controller.reloadPending, "reloadPending cleared after flush")
 
         // Login active blocks automatic reload
@@ -430,6 +440,103 @@ enum WebKitIntegrationTests {
         controller.handleNetworkStatus(isConnected: true)
         expectEqual(scheduled.map(\.delay), [1], "connected with nil url schedules network-restored reload")
         controller.stop()
+    }
+
+    static func testReloadControllerResignGraceAndDraftProtection() {
+        var appActive = true
+        var hasDraft = false
+        var draftChecks = 0
+        var reloadedReasons: [String] = []
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem)] = []
+
+        let controller = ReloadController(
+            isLoginActive: { false },
+            isAppActive: { appActive },
+            isInActiveCall: { false },
+            hasLoadedURL: { true },
+            onReload: { reason in reloadedReasons.append(reason) },
+            scheduleAfter: { delay, work in
+                let item = DispatchWorkItem(block: work)
+                scheduled.append((delay, item))
+                return item
+            },
+            resignActiveGraceDelay: 60.0,
+            checkHasUnsentDraft: { completion in
+                draftChecks += 1
+                completion(hasDraft)
+            },
+            memoryFootprintMB: { 123.4 }
+        )
+
+        // 1. didBecomeActive cancels resign grace delay while preserving reloadPending
+        controller.handleTimerFired()
+        expectTrue(controller.reloadPending, "grace test: active timer sets reloadPending")
+        appActive = false
+        controller.handleApplicationDidResignActive()
+        expectEqual(scheduled.map(\.delay), [60.0], "grace test: resignActive schedules 60s delay")
+        let cancelledItem = scheduled[0].item
+        appActive = true
+        controller.handleApplicationDidBecomeActive()
+        expectTrue(cancelledItem.isCancelled, "didBecomeActive cancels resign grace work item")
+        expectTrue(controller.reloadPending, "didBecomeActive preserves reloadPending")
+        cancelledItem.perform()
+        expectEqual(reloadedReasons.count, 0, "cancelled resign grace item does not reload even if invoked")
+
+        // 2. Resign grace fires after delay when inactive and idle and no draft
+        scheduled.removeAll()
+        appActive = false
+        controller.handleApplicationDidResignActive()
+        expectEqual(scheduled.count, 1, "second resignActive schedules grace item")
+        scheduled[0].item.perform()
+        expectEqual(draftChecks, 1, "deferred-background checks unsent draft")
+        expectEqual(reloadedReasons, ["deferred-background"], "grace reload runs when no unsent draft")
+        expectTrue(!controller.reloadPending, "reloadPending cleared after grace reload")
+
+        // 3. Unsent draft defers both timer and deferred-background reloads and keeps reloadPending true
+        hasDraft = true
+        controller.handleTimerFired()
+        expectEqual(draftChecks, 2, "timer reload checks unsent draft when inactive")
+        expectEqual(reloadedReasons.count, 1, "unsent draft defers timer reload")
+        expectTrue(controller.reloadPending, "unsent draft keeps reloadPending true after timer")
+
+        scheduled.removeAll()
+        controller.handleApplicationDidResignActive()
+        expectEqual(scheduled.count, 1, "resignActive schedules grace reload while draft exists")
+        scheduled[0].item.perform()
+        expectEqual(draftChecks, 3, "deferred-background re-checks unsent draft")
+        expectEqual(reloadedReasons.count, 1, "unsent draft defers deferred-background reload")
+        expectTrue(controller.reloadPending, "unsent draft keeps reloadPending true after deferred-background")
+
+        // 4. Wake and manualReload bypass draft check; manualReload cancels pending grace item
+        scheduled.removeAll()
+        controller.handleSystemDidWake()
+        expectEqual(scheduled.map(\.delay), [2.5], "wake schedules 2.5s reload")
+        scheduled[0].item.perform()
+        expectEqual(draftChecks, 3, "wake reload bypasses draft check")
+        expectEqual(reloadedReasons.last, "wake", "wake reload executes even with draft")
+
+        scheduled.removeAll()
+        appActive = true
+        controller.handleTimerFired()
+        appActive = false
+        controller.handleApplicationDidResignActive()
+        expectEqual(scheduled.count, 1, "grace item queued before manualReload")
+        let preManualGraceItem = scheduled[0].item
+        controller.manualReload()
+        expectTrue(preManualGraceItem.isCancelled, "manualReload cancels pending grace work item")
+        expectEqual(draftChecks, 3, "manualReload bypasses draft check")
+        expectEqual(reloadedReasons.last, "manual", "manualReload executes even with draft")
+        expectTrue(!controller.reloadPending, "manualReload clears reloadPending")
+
+        controller.stop()
+    }
+
+    static func testCurrentMemoryFootprintMB() {
+        let footprint = WebViewHelpers.currentMemoryFootprintMB()
+        expectTrue(footprint != nil, "currentMemoryFootprintMB returns a value")
+        if let footprint {
+            expectTrue(footprint.isFinite && footprint > 0, "currentMemoryFootprintMB is positive finite (got \(footprint))")
+        }
     }
 
     static func testWindowChromeControllerThemeAndDragGuard() {
@@ -936,6 +1043,7 @@ enum WebKitIntegrationTests {
         expectEqual(callControllers.count, 0, "onClose removes closed call window from tracking array")
 
         reloadController.handleApplicationDidResignActive()
+        scheduled.last?.item.perform()
         expectEqual(reloadedReasons, ["deferred-background"], "resignActive flushes deferred reload after call closes")
         expectTrue(!reloadController.reloadPending, "reloadPending cleared after deferred reload flushes")
 
@@ -2252,6 +2360,8 @@ enum WebKitIntegrationTests {
         testVerticalTrafficLightsAndTopDragStrip()
         testVerticalTrafficLightsActionsAndDragGuard()
         testReloadControllerLifecycle()
+        testReloadControllerResignGraceAndDraftProtection()
+        testCurrentMemoryFootprintMB()
         testWindowChromeControllerThemeAndDragGuard()
         testZoomLevelClamping()
         testPermissionDeniedAlertInfo()

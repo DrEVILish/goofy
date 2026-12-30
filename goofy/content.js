@@ -8,6 +8,8 @@ window.__GOOFY = {
 
   TOP_LEFT_CONTROL_SELECTOR: '[role="button"], button, a',
 
+  MAX_THREAD_SNAPSHOTS: 500,
+
   INTERACTIVE_DRAG_EXCLUDE_SELECTOR: [
     "a",
     "button",
@@ -291,6 +293,22 @@ window.__GOOFY = {
   isInboxActive: function () {
     const firstTab = this.findVisibleElement('[role="tablist"] [role="tab"]');
     return firstTab?.getAttribute("aria-selected") === "true";
+  },
+
+  hasUnsentDraft: function () {
+    const composers = this.queryAll(
+      document,
+      '[role="main"] [role="textbox"][contenteditable="true"], [role="main"] textarea',
+    );
+    for (const el of composers) {
+      if (!this.isElementVisible(el)) continue;
+      const isTextarea = el.tagName?.toUpperCase() === "TEXTAREA";
+      const raw = isTextarea ? el.value : el.textContent;
+      if (typeof raw === "string" && raw.trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
   },
 
   getSnippetElement: function (anchor) {
@@ -1241,6 +1259,19 @@ window.__GOOFY = {
         });
       }
     });
+
+    if (
+      this.threadSnapshots &&
+      this.threadSnapshots.size > this.MAX_THREAD_SNAPSHOTS
+    ) {
+      const currentKeys = new Set(threads.map((t) => t.threadKey));
+      for (const key of this.threadSnapshots.keys()) {
+        if (this.threadSnapshots.size <= this.MAX_THREAD_SNAPSHOTS) break;
+        if (!currentKeys.has(key)) {
+          this.threadSnapshots.delete(key);
+        }
+      }
+    }
 
     return unreadCount;
   },
