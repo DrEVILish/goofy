@@ -47,6 +47,42 @@ class ViewController: NSViewController {
         }
     }
 
+    // Notification preference
+    static let showNotificationsWhenActiveKey = "ShowNotificationsWhenActive"
+
+    private var showNotificationsWhenActive: Bool {
+        get {
+            UserDefaults.standard.bool(forKey: Self.showNotificationsWhenActiveKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.showNotificationsWhenActiveKey)
+        }
+    }
+
+    static func presentationOptions(
+        forThreadKey threadKey: String,
+        isAppActive: Bool,
+        isWindowVisible: Bool,
+        isWindowMiniaturized: Bool,
+        currentURL: URL?,
+        showWhenActive: Bool
+    ) -> UNNotificationPresentationOptions {
+        let isCurrentThread = GoofyPolicy.isSameMessageThread(
+            currentURL: currentURL, threadKey: threadKey)
+        switch GoofyPolicy.foregroundNotificationPresentation(
+            isAppActive: isAppActive,
+            isWindowVisible: isWindowVisible,
+            isWindowMiniaturized: isWindowMiniaturized,
+            isCurrentThread: isCurrentThread,
+            showWhenActive: showWhenActive
+        ) {
+        case .bannerAndSound:
+            return [.banner, .sound]
+        case .none:
+            return []
+        }
+    }
+
     private var windowConfigured = false
     private var isAuthenticated = false
     private var safariLoginController: SafariLoginController?
@@ -266,6 +302,12 @@ class ViewController: NSViewController {
                 }
             }
         }
+    }
+
+    // MARK: - Notifications Preference Action
+
+    @IBAction func toggleNotificationsWhenActive(_ sender: Any?) {
+        showNotificationsWhenActive.toggle()
     }
 
     // MARK: - Notifications Setup
@@ -761,8 +803,16 @@ extension ViewController: UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler:
             @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        // Show notification even when app is in foreground
-        completionHandler([.banner, .sound])
+        let threadKey = notification.request.content.userInfo["threadKey"] as? String ?? ""
+        let options = Self.presentationOptions(
+            forThreadKey: threadKey,
+            isAppActive: NSApp.isActive,
+            isWindowVisible: view.window?.isVisible ?? false,
+            isWindowMiniaturized: view.window?.isMiniaturized ?? false,
+            currentURL: webView?.url,
+            showWhenActive: showNotificationsWhenActive
+        )
+        completionHandler(options)
     }
 
     // Handle notification click
@@ -775,5 +825,17 @@ extension ViewController: UNUserNotificationCenterDelegate {
             navigateToThread(threadKey: threadKey)
         }
         completionHandler()
+    }
+}
+
+// MARK: - NSMenuItemValidation
+
+extension ViewController: NSMenuItemValidation {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleNotificationsWhenActive(_:)) {
+            menuItem.state = showNotificationsWhenActive ? .on : .off
+            return true
+        }
+        return true
     }
 }

@@ -307,4 +307,79 @@ enum GoofyPolicy {
         let px = max(16.0, ceil(verticalTrafficLightsWidth / clampedZoom))
         return "\(Int(px))px"
     }
+
+    enum NotificationPresentation: Equatable, Sendable {
+        case bannerAndSound
+        case none
+    }
+
+    nonisolated static func normalizedMessagesPath(_ rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let extractedPath: String
+        if let components = URLComponents(string: trimmed) {
+            if let scheme = components.scheme {
+                guard scheme.lowercased() == "https",
+                    hostMatches(components.host, domains: ["facebook.com"])
+                else {
+                    return nil
+                }
+            } else if components.host != nil {
+                return nil
+            }
+            extractedPath = components.path
+        } else {
+            guard trimmed.hasPrefix("/"), !trimmed.hasPrefix("//") else { return nil }
+            let withoutFragment = trimmed.split(
+                separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
+            let withoutQuery = withoutFragment.split(
+                separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0]
+            extractedPath = String(withoutQuery)
+        }
+
+        var normalized = extractedPath.lowercased()
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+
+        guard normalized.hasPrefix("/messages/") else {
+            return nil
+        }
+
+        let segments = normalized.split(separator: "/")
+        if segments.contains(".") || segments.contains("..") {
+            return nil
+        }
+
+        return normalized
+    }
+
+    nonisolated static func isSameMessageThread(currentURL: URL?, threadKey: String) -> Bool {
+        guard let currentURL,
+            isHTTPS(currentURL),
+            hostMatches(currentURL.host, domains: ["facebook.com"]),
+            let currentPath = normalizedMessagesPath(currentURL.absoluteString),
+            let threadPath = normalizedMessagesPath(threadKey)
+        else {
+            return false
+        }
+        return currentPath == threadPath
+    }
+
+    nonisolated static func foregroundNotificationPresentation(
+        isAppActive: Bool,
+        isWindowVisible: Bool,
+        isWindowMiniaturized: Bool,
+        isCurrentThread: Bool,
+        showWhenActive: Bool
+    ) -> NotificationPresentation {
+        if !isAppActive || !isWindowVisible || isWindowMiniaturized {
+            return .bannerAndSound
+        }
+        if isCurrentThread {
+            return .none
+        }
+        return showWhenActive ? .bannerAndSound : .none
+    }
 }

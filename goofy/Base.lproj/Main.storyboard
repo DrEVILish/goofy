@@ -75,6 +75,12 @@
                                                 <action selector="logOut:" target="Ady-hI-5gd" id="file-logout-action"/>
                                             </connections>
                                         </menuItem>
+                                        <menuItem title="Notifications When Active" id="file-notifications-when-active">
+                                            <modifierMask key="keyEquivalentModifierMask"/>
+                                            <connections>
+                                                <action selector="toggleNotificationsWhenActive:" target="Ady-hI-5gd" id="file-notifications-when-active-action"/>
+                                            </connections>
+                                        </menuItem>
                                         <menuItem isSeparatorItem="YES" id="file-sep2"/>
                                         <menuItem title="Close Window" keyEquivalent="w" id="file-close-window">
                                             <connections>

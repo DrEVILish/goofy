@@ -811,6 +811,254 @@ enum GoofyPolicyTests {
         expectEqual(GoofyPolicy.trafficLightsHeaderInsetCSS(zoomLevel: 5.0, isFullScreen: false), "16px", "5.0x zoom clamped to 3.0x -> 16px")
         expectEqual(GoofyPolicy.trafficLightsHeaderInsetCSS(zoomLevel: 1.0, isFullScreen: true), nil, "fullscreen returns nil inset")
 
+        // normalizedMessagesPath
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/t/123"), "/messages/t/123", "thread path unchanged")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/t/123/"), "/messages/t/123", "single trailing slash stripped")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/t/123///"), "/messages/t/123", "multiple trailing slashes stripped")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/e2ee/t/456/?foo=bar#baz"), "/messages/e2ee/t/456", "e2ee path strips slash query fragment")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/e2ee/t/456?foo=bar"), "/messages/e2ee/t/456", "e2ee path strips query")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/t/789#section"), "/messages/t/789", "thread path strips fragment")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("https://www.facebook.com/messages/t/123"), "/messages/t/123", "absolute facebook URL normalized")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("https://www.facebook.com/messages/t/123/?ref=notif#top"), "/messages/t/123", "absolute facebook URL strips query fragment slash")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("HTTPS://WWW.FACEBOOK.COM/MESSAGES/T/AbC123/"), "/messages/t/abc123", "absolute uppercase URL lowercased")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("https://m.facebook.com/messages/e2ee/t/999/"), "/messages/e2ee/t/999", "m.facebook.com e2ee URL normalized")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("  /messages/t/123/  "), "/messages/t/123", "surrounding whitespace trimmed")
+        expectEqual(GoofyPolicy.normalizedMessagesPath(""), nil, "empty path rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("   "), nil, "whitespace-only path rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/"), nil, "root path rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages"), nil, "/messages without subpath rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/"), nil, "/messages/ with trailing slash rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages///"), nil, "/messages/// rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/?foo=bar"), nil, "/messages/?foo=bar rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/marketplace"), nil, "/marketplace rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messagesettings/123"), nil, "/messagesettings/123 rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("messages/t/123"), nil, "relative path without leading slash rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/../settings"), nil, "parent traversal rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/t/.."), nil, "trailing parent traversal rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("/messages/./t/123"), nil, "dot segment rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("https://example.com/messages/t/123"), nil, "non-facebook https URL rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("https://facebook.com.evil.com/messages/t/123"), nil, "lookalike facebook host rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("http://www.facebook.com/messages/t/123"), nil, "http facebook URL rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("//www.facebook.com/messages/t/123"), nil, "protocol-relative URL rejected")
+        expectEqual(GoofyPolicy.normalizedMessagesPath("javascript:/messages/t/123"), nil, "javascript scheme rejected")
+
+        // isSameMessageThread
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/t/123"),
+                threadKey: "/messages/t/123"
+            ),
+            true,
+            "exact same thread matches"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/t/123/"),
+                threadKey: "/messages/t/123"
+            ),
+            true,
+            "currentURL trailing slash matches threadKey without slash"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/t/123"),
+                threadKey: "/messages/t/123/"
+            ),
+            true,
+            "currentURL without slash matches threadKey trailing slash"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/t/123/?ref=inbox#bottom"),
+                threadKey: "/messages/t/123/?foo=bar#top"
+            ),
+            true,
+            "query params and fragments ignored on both sides"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/e2ee/t/456/?a=1"),
+                threadKey: "/messages/e2ee/t/456/"
+            ),
+            true,
+            "e2ee thread matches"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/e2ee/t/456/"),
+                threadKey: "/messages/t/456/"
+            ),
+            false,
+            "e2ee thread does not match standard thread"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/t/123/"),
+                threadKey: "https://m.facebook.com/messages/t/123?ref=notif"
+            ),
+            true,
+            "absolute facebook threadKey matches"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("HTTPS://WWW.FACEBOOK.COM/MESSAGES/T/AbC/"),
+                threadKey: "/messages/t/abc"
+            ),
+            true,
+            "case-insensitive URL and threadKey match"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/t/123/"),
+                threadKey: "/MESSAGES/T/123/"
+            ),
+            true,
+            "uppercase threadKey matches lowercase URL"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/t/123/"),
+                threadKey: "/messages/t/999/"
+            ),
+            false,
+            "different thread IDs do not match"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/"),
+                threadKey: "/messages/"
+            ),
+            false,
+            "inbox root /messages/ does not match as a thread"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/t/123/"),
+                threadKey: ""
+            ),
+            false,
+            "empty threadKey does not match"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/marketplace"),
+                threadKey: "/marketplace"
+            ),
+            false,
+            "non-messages path does not match"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://example.com/messages/t/123/"),
+                threadKey: "/messages/t/123"
+            ),
+            false,
+            "non-facebook currentURL does not match"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://facebook.com.evil.com/messages/t/123/"),
+                threadKey: "/messages/t/123"
+            ),
+            false,
+            "lookalike currentURL does not match"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("http://www.facebook.com/messages/t/123/"),
+                threadKey: "/messages/t/123"
+            ),
+            false,
+            "http facebook currentURL does not match"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(
+                currentURL: url("https://www.facebook.com/messages/t/123/"),
+                threadKey: "https://example.com/messages/t/123"
+            ),
+            false,
+            "non-facebook absolute threadKey does not match"
+        )
+        expectEqual(
+            GoofyPolicy.isSameMessageThread(currentURL: nil, threadKey: "/messages/t/123"),
+            false,
+            "nil currentURL does not match"
+        )
+
+        // foregroundNotificationPresentation
+        expectEqual(
+            GoofyPolicy.foregroundNotificationPresentation(
+                isAppActive: false, isWindowVisible: true, isWindowMiniaturized: false,
+                isCurrentThread: true, showWhenActive: false
+            ),
+            .bannerAndSound,
+            "inactive app always shows notification even for current thread"
+        )
+        expectEqual(
+            GoofyPolicy.foregroundNotificationPresentation(
+                isAppActive: false, isWindowVisible: true, isWindowMiniaturized: false,
+                isCurrentThread: false, showWhenActive: true
+            ),
+            .bannerAndSound,
+            "inactive app shows notification when showWhenActive is true"
+        )
+        expectEqual(
+            GoofyPolicy.foregroundNotificationPresentation(
+                isAppActive: false, isWindowVisible: false, isWindowMiniaturized: true,
+                isCurrentThread: false, showWhenActive: false
+            ),
+            .bannerAndSound,
+            "inactive hidden miniaturized window shows notification"
+        )
+        expectEqual(
+            GoofyPolicy.foregroundNotificationPresentation(
+                isAppActive: true, isWindowVisible: false, isWindowMiniaturized: false,
+                isCurrentThread: true, showWhenActive: false
+            ),
+            .bannerAndSound,
+            "hidden window shows notification even when app active and current thread"
+        )
+        expectEqual(
+            GoofyPolicy.foregroundNotificationPresentation(
+                isAppActive: true, isWindowVisible: true, isWindowMiniaturized: true,
+                isCurrentThread: true, showWhenActive: false
+            ),
+            .bannerAndSound,
+            "miniaturized window shows notification even when app active and current thread"
+        )
+        expectEqual(
+            GoofyPolicy.foregroundNotificationPresentation(
+                isAppActive: true, isWindowVisible: true, isWindowMiniaturized: false,
+                isCurrentThread: true, showWhenActive: false
+            ),
+            .none,
+            "active visible current thread suppressed when showWhenActive is false"
+        )
+        expectEqual(
+            GoofyPolicy.foregroundNotificationPresentation(
+                isAppActive: true, isWindowVisible: true, isWindowMiniaturized: false,
+                isCurrentThread: true, showWhenActive: true
+            ),
+            .none,
+            "active visible current thread suppressed even when showWhenActive is true"
+        )
+        expectEqual(
+            GoofyPolicy.foregroundNotificationPresentation(
+                isAppActive: true, isWindowVisible: true, isWindowMiniaturized: false,
+                isCurrentThread: false, showWhenActive: false
+            ),
+            .none,
+            "active visible other thread suppressed when showWhenActive is false"
+        )
+        expectEqual(
+            GoofyPolicy.foregroundNotificationPresentation(
+                isAppActive: true, isWindowVisible: true, isWindowMiniaturized: false,
+                isCurrentThread: false, showWhenActive: true
+            ),
+            .bannerAndSound,
+            "active visible other thread shown when showWhenActive is true"
+        )
+
         print("GoofyPolicyTests: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)

@@ -1,5 +1,6 @@
 import AVFoundation
 import Cocoa
+import UserNotifications
 import WebKit
 
 @main
@@ -497,6 +498,287 @@ enum WebKitIntegrationTests {
         let none = ViewController.permissionDeniedAlertInfo(for: [])
         expectEqual(none.deviceName, "media device", "unknown deviceName")
         expectTrue(none.settingsPane == nil, "unknown settingsPane is nil")
+    }
+
+    static func testNotificationPresentationOptions() {
+        let threadURL = URL(string: "https://www.facebook.com/messages/t/12345/")!
+        let e2eeURL = URL(string: "https://www.facebook.com/messages/e2ee/t/67890/?ref=notif")!
+
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: false,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: threadURL,
+                showWhenActive: false
+            ),
+            [.banner, .sound],
+            "inactive app presents banner and sound"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: true,
+                isWindowVisible: false,
+                isWindowMiniaturized: false,
+                currentURL: threadURL,
+                showWhenActive: false
+            ),
+            [.banner, .sound],
+            "hidden window presents banner and sound"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: true,
+                currentURL: threadURL,
+                showWhenActive: false
+            ),
+            [.banner, .sound],
+            "miniaturized window presents banner and sound"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: threadURL,
+                showWhenActive: false
+            ),
+            [],
+            "active current thread suppressed when showWhenActive is false"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: threadURL,
+                showWhenActive: true
+            ),
+            [],
+            "active current thread suppressed even when showWhenActive is true"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/99999",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: threadURL,
+                showWhenActive: false
+            ),
+            [],
+            "active other thread suppressed when showWhenActive is false"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/99999",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: threadURL,
+                showWhenActive: true
+            ),
+            [.banner, .sound],
+            "active other thread presents banner and sound when showWhenActive is true"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/e2ee/t/67890/",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: e2eeURL,
+                showWhenActive: true
+            ),
+            [],
+            "active e2ee thread suppressed across trailing slash and query params"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: nil,
+                showWhenActive: true
+            ),
+            [.banner, .sound],
+            "nil currentURL with showWhenActive true presents banner and sound"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: nil,
+                showWhenActive: false
+            ),
+            [],
+            "nil currentURL with showWhenActive false suppresses notification"
+        )
+    }
+
+    static func testPushStateUpdatesActiveThreadDetection() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: config)
+        let navWaiter = NavWaiter()
+        webView.navigationDelegate = navWaiter
+        webView.loadHTMLString(
+            "<!doctype html><html><body></body></html>",
+            baseURL: URL(string: "https://www.facebook.com/messages/")!
+        )
+        expectTrue(pumpUntil(timeout: 10.0) { navWaiter.finished }, "pushState page loaded")
+
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: webView.url,
+                showWhenActive: true
+            ),
+            [.banner, .sound],
+            "inbox root does not suppress thread notification when showWhenActive is true"
+        )
+
+        let (_, pushErr1) = evalJS(
+            webView,
+            "(() => { history.pushState({}, '', '/messages/t/12345/'); return window.location.href; })()"
+        )
+        expectTrue(pushErr1 == nil, "first history.pushState succeeded")
+        expectTrue(
+            pumpUntil(timeout: 3.0) {
+                GoofyPolicy.isSameMessageThread(currentURL: webView.url, threadKey: "/messages/t/12345")
+            },
+            "webView.url updated after pushState to /messages/t/12345/"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: webView.url,
+                showWhenActive: true
+            ),
+            [],
+            "pushed current thread suppresses notification even when showWhenActive is true"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345/?ref=notif",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: webView.url,
+                showWhenActive: true
+            ),
+            [],
+            "pushed current thread matches threadKey with query params"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/99999",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: webView.url,
+                showWhenActive: true
+            ),
+            [.banner, .sound],
+            "other thread still presents when showWhenActive is true"
+        )
+
+        let (_, pushErr2) = evalJS(
+            webView,
+            "(() => { history.pushState({}, '', '/messages/e2ee/t/67890/?foo=bar#baz'); return window.location.href; })()"
+        )
+        expectTrue(pushErr2 == nil, "second history.pushState succeeded")
+        expectTrue(
+            pumpUntil(timeout: 3.0) {
+                GoofyPolicy.isSameMessageThread(currentURL: webView.url, threadKey: "/messages/e2ee/t/67890")
+            },
+            "webView.url updated after pushState to e2ee thread"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/e2ee/t/67890/",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: webView.url,
+                showWhenActive: true
+            ),
+            [],
+            "pushed e2ee current thread suppresses notification"
+        )
+        expectEqual(
+            ViewController.presentationOptions(
+                forThreadKey: "/messages/t/12345",
+                isAppActive: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                currentURL: webView.url,
+                showWhenActive: true
+            ),
+            [.banner, .sound],
+            "previous thread presents again after navigating to e2ee thread"
+        )
+    }
+
+    static func testNotificationsWhenActiveMenuValidation() {
+        let defaults = UserDefaults.standard
+        let key = ViewController.showNotificationsWhenActiveKey
+        let previousValue = defaults.object(forKey: key)
+        defer {
+            if let previousValue {
+                defaults.set(previousValue, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
+
+        defaults.removeObject(forKey: key)
+
+        let vc = ViewController(nibName: nil, bundle: nil)
+        let toggleItem = NSMenuItem(
+            title: "Notifications When Active",
+            action: #selector(ViewController.toggleNotificationsWhenActive(_:)),
+            keyEquivalent: ""
+        )
+
+        expectTrue(vc.validateMenuItem(toggleItem), "validateMenuItem returns true for toggle item (default)")
+        expectEqual(toggleItem.state, .off, "default menu item state is off")
+        expectEqual(defaults.bool(forKey: key), false, "default preference value is false")
+
+        vc.toggleNotificationsWhenActive(toggleItem)
+        expectEqual(defaults.bool(forKey: key), true, "toggle sets preference to true")
+        expectTrue(vc.validateMenuItem(toggleItem), "validateMenuItem returns true when enabled")
+        expectEqual(toggleItem.state, .on, "menu item state is on after first toggle")
+
+        vc.toggleNotificationsWhenActive(toggleItem)
+        expectEqual(defaults.bool(forKey: key), false, "second toggle sets preference to false")
+        expectTrue(vc.validateMenuItem(toggleItem), "validateMenuItem returns true when disabled")
+        expectEqual(toggleItem.state, .off, "menu item state is off after second toggle")
+
+        let otherItem = NSMenuItem(
+            title: "Reload Page",
+            action: #selector(ViewController.reloadPage(_:)),
+            keyEquivalent: "r"
+        )
+        otherItem.state = .mixed
+        expectTrue(vc.validateMenuItem(otherItem), "validateMenuItem returns true for unrelated selector")
+        expectEqual(otherItem.state, .mixed, "validateMenuItem leaves unrelated item state unchanged")
     }
 
     static func testPrepareDownloadDestination(repoDir: URL) {
@@ -1496,6 +1778,9 @@ enum WebKitIntegrationTests {
         testWindowChromeControllerThemeAndDragGuard()
         testZoomLevelClamping()
         testPermissionDeniedAlertInfo()
+        testNotificationPresentationOptions()
+        testPushStateUpdatesActiveThreadDetection()
+        testNotificationsWhenActiveMenuValidation()
         testPrepareDownloadDestination(repoDir: repoURL)
         testSafariLoginControllerCloseCleanup()
         testWebViewEndToEnd(repoDir: repoURL)
