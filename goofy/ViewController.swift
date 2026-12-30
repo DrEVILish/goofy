@@ -7,44 +7,60 @@
 
 import AVFoundation
 import Cocoa
-import Network
+import os
 import UserNotifications
 import WebKit
 
 class ViewController: NSViewController {
 
     private var webView: GoofyWebView!
+    private let chromeController = WindowChromeController()
+    private var reloadController: ReloadController?
     private let messageHandlerName = "goofy"
 
     // Zoom properties
     private static let zoomKey = "WebViewZoomLevel"
+    static func clampZoomLevel(_ value: CGFloat) -> CGFloat {
+        min(max(value, 0.5), 3.0)
+    }
+
+    static func resolvedZoomLevel(stored: Double) -> CGFloat {
+        stored == 0 ? 1.0 : clampZoomLevel(CGFloat(stored))
+    }
+
+    static func shouldAcceptMouseDownForDrag(
+        clickCount: Int, modifierFlags: NSEvent.ModifierFlags
+    ) -> Bool {
+        WindowChromeController.shouldAcceptMouseDownForDrag(
+            clickCount: clickCount, modifierFlags: modifierFlags)
+    }
+
     private var zoomLevel: CGFloat {
         get {
-            let stored = UserDefaults.standard.double(forKey: Self.zoomKey)
-            return stored == 0 ? 1.0 : CGFloat(stored)
+            Self.resolvedZoomLevel(stored: UserDefaults.standard.double(forKey: Self.zoomKey))
         }
         set {
-            let clamped = min(max(newValue, 0.5), 3.0)
+            let clamped = Self.clampZoomLevel(newValue)
             UserDefaults.standard.set(Double(clamped), forKey: Self.zoomKey)
             webView.pageZoom = clamped
+            chromeController.applyLayoutToWebView()
         }
     }
 
-    // Periodic reload properties
-    private let reloadInterval: TimeInterval = 3 * 60 * 60  // 3 hours
-    private var reloadPending = false
-    private var reloadTimer: Timer?
-    private var networkMonitor: NWPathMonitor?
-    private var wasNetworkConnected = true
     private var windowConfigured = false
     private var isAuthenticated = false
     private var safariLoginController: SafariLoginController?
+
+    private var isInActiveCall: Bool {
+        webView.cameraCaptureState != .none || webView.microphoneCaptureState != .none
+    }
 
     // MARK: - Lifecycle
 
     override func viewDidLoad() {
         super.viewDidLoad()
         setupWebView()
+        setupReloadController()
         setupNotifications()
         loadMessenger()
     }
@@ -52,17 +68,18 @@ class ViewController: NSViewController {
     override func viewDidAppear() {
         super.viewDidAppear()
         if !windowConfigured {
-            configureWindow()
-            setupPeriodicReload()
+            if let window = view.window {
+                chromeController.configure(window: window)
+            }
+            reloadController?.start()
             windowConfigured = true
         }
     }
 
     deinit {
-        reloadTimer?.invalidate()
-        networkMonitor?.cancel()
-        NotificationCenter.default.removeObserver(self)
-        webView.configuration.userContentController.removeScriptMessageHandler(
+        reloadController?.stop()
+        chromeController.stop()
+        webView?.configuration.userContentController.removeScriptMessageHandler(
             forName: messageHandlerName, contentWorld: .defaultClient)
     }
 
@@ -75,7 +92,8 @@ class ViewController: NSViewController {
         let userContentController = WKUserContentController()
 
         // Use .defaultClient world to isolate our code from the page's JS
-        userContentController.add(self, contentWorld: .defaultClient, name: messageHandlerName)
+        userContentController.add(
+            WeakScriptMessageHandler(self), contentWorld: .defaultClient, name: messageHandlerName)
 
         // Inject style.css at document start (before page renders)
         if let cssURL = Bundle.main.url(forResource: "style", withExtension: "css"),
@@ -85,12 +103,22 @@ class ViewController: NSViewController {
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "`", with: "\\`")
                 .replacingOccurrences(of: "$", with: "\\$")
+            let initialInsetJS: String
+            if let inset = GoofyPolicy.trafficLightsHeaderInsetCSS(
+                zoomLevel: Double(zoomLevel), isFullScreen: false)
+            {
+                initialInsetJS =
+                    "document.documentElement.style.setProperty('--goofy-traffic-lights-inset', '\(inset)');"
+            } else {
+                initialInsetJS = ""
+            }
             let cssScript = WKUserScript(
                 source: """
                     (function() {
                         const style = document.createElement('style');
                         style.textContent = `\(escapedCSS)`;
                         (document.head || document.documentElement).appendChild(style);
+                        \(initialInsetJS)
                     })();
                     """,
                 injectionTime: .atDocumentStart,
@@ -120,153 +148,40 @@ class ViewController: NSViewController {
         webView.translatesAutoresizingMaskIntoConstraints = false
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        webView.underPageBackgroundColor = .windowBackgroundColor
 
         webView.allowsBackForwardNavigationGestures = true
 
         // Set custom user agent to appear as Safari
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersion
-        let osVersionString =
-            "\(osVersion.majorVersion)_\(osVersion.minorVersion)_\(osVersion.patchVersion)"
-        webView.customUserAgent =
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X \(osVersionString)) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        webView.customUserAgent = WebViewHelpers.safariUserAgent
 
         webView.pageZoom = zoomLevel
 
-        view.addSubview(webView)
-
-        NSLayoutConstraint.activate([
-            webView.topAnchor.constraint(equalTo: view.topAnchor),
-            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
+        chromeController.install(in: view, webView: webView) { [weak self] in
+            self?.zoomLevel ?? 1.0
+        }
     }
 
-    private func configureWindow() {
-        guard let window = view.window else { return }
-
-        // Set minimum window size
-        window.minSize = NSSize(width: 400, height: 600)
-
-        // On first launch, no saved frame exists — set default size
-        if UserDefaults.standard.string(forKey: "NSWindow Frame MainWindow") == nil {
-            window.setContentSize(NSSize(width: 1200, height: 800))
-            window.center()
-        }
-
-        // Make window resizable
-        window.styleMask.insert(.resizable)
-
-        // Full-size content view with transparent titlebar for inset traffic lights
-        window.styleMask.insert(.fullSizeContentView)
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-
-        // Add toolbar for inset traffic light style and window corner radius
-        let toolbar = NSToolbar(identifier: "MainToolbar")
-        window.toolbar = toolbar
-        window.toolbarStyle = .unified
-
-        // Set background color for window and titlebar
-        window.backgroundColor = NSColor(
-            red: 245 / 255, green: 245 / 255, blue: 245 / 255, alpha: 1.0)
+    private func setupReloadController() {
+        reloadController = ReloadController(
+            isLoginActive: { [weak self] in self?.safariLoginController != nil },
+            isInActiveCall: { [weak self] in self?.isInActiveCall ?? false },
+            hasLoadedURL: { [weak self] in self?.webView.url != nil },
+            onReload: { [weak self] _ in
+                guard let self else { return }
+                if GoofyPolicy.shouldReloadCurrentURLInPlace(self.webView.url) {
+                    self.webView.reload()
+                } else {
+                    self.loadMessenger()
+                }
+            }
+        )
     }
 
     private func loadMessenger() {
         guard let url = URL(string: "https://www.facebook.com/messages/") else { return }
         let request = URLRequest(url: url)
         webView.load(request)
-    }
-
-    // MARK: - Periodic Reload
-
-    private func setupPeriodicReload() {
-        // Observer for when app goes to background - handles pending reloads
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(applicationDidResignActive),
-            name: NSApplication.didResignActiveNotification,
-            object: nil
-        )
-
-        // Observer for system wake from sleep
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(systemDidWake),
-            name: NSWorkspace.didWakeNotification,
-            object: NSWorkspace.shared
-        )
-
-        // Timer that fires every 4 hours
-        reloadTimer = Timer.scheduledTimer(
-            withTimeInterval: reloadInterval,
-            repeats: true
-        ) { [weak self] _ in
-            self?.timerFired()
-        }
-
-        // Network connectivity monitor
-        setupNetworkMonitor()
-    }
-
-    private func setupNetworkMonitor() {
-        networkMonitor = NWPathMonitor()
-        networkMonitor?.pathUpdateHandler = { [weak self] path in
-            DispatchQueue.main.async {
-                self?.handleNetworkChange(path)
-            }
-        }
-        networkMonitor?.start(queue: DispatchQueue(label: "NetworkMonitor"))
-    }
-
-    private func timerFired() {
-        if NSApplication.shared.isActive {
-            // App is in foreground - defer reload
-            reloadPending = true
-            print("Reload deferred - app is in foreground")
-        } else {
-            // App is in background - reload now
-            performReload()
-        }
-    }
-
-    @objc private func systemDidWake(_ notification: Notification) {
-        print("System woke from sleep - reloading")
-        performReload()
-    }
-
-    private func handleNetworkChange(_ path: NWPath) {
-        let isConnected = path.status == .satisfied
-
-        // Reload when connection is restored after being disconnected
-        if !wasNetworkConnected && isConnected {
-            print("Network connection restored - reloading")
-            performReload()
-        }
-
-        wasNetworkConnected = isConnected
-    }
-
-    private func performReload() {
-        reloadPending = false
-        webView.reload()
-        print("Reload performed")
-    }
-
-    @objc private func applicationDidResignActive(_ notification: Notification) {
-        if reloadPending {
-            performReload()
-        }
-    }
-
-    // MARK: - Window Actions (forwarded to window)
-
-    @IBAction func performMiniaturize(_ sender: Any?) {
-        view.window?.performMiniaturize(sender)
-    }
-
-    @IBAction func performZoom(_ sender: Any?) {
-        view.window?.performZoom(sender)
     }
 
     // MARK: - Zoom Actions
@@ -286,7 +201,7 @@ class ViewController: NSViewController {
     // MARK: - Reload Action (CMD+R)
 
     @IBAction func reloadPage(_ sender: Any?) {
-        loadMessenger()
+        reloadController?.manualReload()
     }
 
     // MARK: - New Message Action (CMD+N)
@@ -295,7 +210,9 @@ class ViewController: NSViewController {
         let script = "window.__GOOFY.newMessage();"
         webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
             if case .failure(let error) = result {
-                print("Failed to trigger new message: \(error)")
+                WebViewHelpers.logger.error(
+                    "Failed to trigger new message: \(error.localizedDescription, privacy: .public)"
+                )
             }
         }
     }
@@ -306,7 +223,8 @@ class ViewController: NSViewController {
         let script = "window.__GOOFY.focusSearch();"
         webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
             if case .failure(let error) = result {
-                print("Failed to focus search: \(error)")
+                WebViewHelpers.logger.error(
+                    "Failed to focus search: \(error.localizedDescription, privacy: .public)")
             }
         }
     }
@@ -314,12 +232,16 @@ class ViewController: NSViewController {
     // MARK: - Login with Safari Action
 
     @IBAction func loginWithSafari(_ sender: Any?) {
+        guard safariLoginController == nil else { return }
+        reloadController?.cancelPending()
         view.window?.orderOut(nil)
         let controller = SafariLoginController()
         safariLoginController = controller
-        controller.startLogin { [weak self] in
+        controller.startLogin { [weak self] loggedIn in
             self?.safariLoginController = nil
-            self?.loadMessenger()
+            if loggedIn {
+                self?.loadMessenger()
+            }
             self?.view.window?.makeKeyAndOrderFront(nil)
         }
     }
@@ -327,14 +249,16 @@ class ViewController: NSViewController {
     // MARK: - Log Out Action
 
     @IBAction func logOut(_ sender: Any?) {
+        reloadController?.cancelPending()
         isAuthenticated = false
+        updateBadge(count: 0)
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         let dataStore = WKWebsiteDataStore.default()
         let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
 
         dataStore.fetchDataRecords(ofTypes: dataTypes) { records in
             let messengerRecords = records.filter { record in
-                record.displayName.contains("messenger.com")
-                    || record.displayName.contains("facebook.com")
+                GoofyPolicy.isDataRecordDomainMatch(record.displayName)
             }
             dataStore.removeData(ofTypes: dataTypes, for: messengerRecords) {
                 DispatchQueue.main.async {
@@ -353,9 +277,12 @@ class ViewController: NSViewController {
         // Request permission
         center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
             if let error = error {
-                print("Notification authorization error: \(error)")
+                WebViewHelpers.logger.error(
+                    "Notification authorization error: \(error.localizedDescription, privacy: .public)"
+                )
             }
-            print("Notification permission granted: \(granted)")
+            WebViewHelpers.logger.info(
+                "Notification permission granted: \(granted, privacy: .public)")
         }
     }
 
@@ -369,6 +296,12 @@ class ViewController: NSViewController {
                 NSApp.dockTile.badgeLabel = nil
             }
         }
+    }
+
+    // MARK: - Theme Updates
+
+    private func applyTheme(backgroundColor: String) {
+        chromeController.applyTheme(backgroundColor: backgroundColor)
     }
 
     // MARK: - Show Notification
@@ -386,7 +319,8 @@ class ViewController: NSViewController {
 
         UNUserNotificationCenter.current().add(request) { error in
             if let error = error {
-                print("Failed to show notification: \(error)")
+                WebViewHelpers.logger.error(
+                    "Failed to show notification: \(error.localizedDescription, privacy: .public)")
             }
         }
     }
@@ -394,17 +328,27 @@ class ViewController: NSViewController {
     // MARK: - Navigate to Thread
 
     func navigateToThread(threadKey: String) {
-        let escapedKey = threadKey.replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "window.__GOOFY.navigateToThread(\"\(escapedKey)\");"
-        webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+        webView.callAsyncJavaScript(
+            "window.__GOOFY.navigateToThread(threadKey);",
+            arguments: ["threadKey": threadKey],
+            in: nil,
+            in: .defaultClient
+        ) { result in
             if case .failure(let error) = result {
-                print("Failed to navigate to thread: \(error)")
+                WebViewHelpers.logger.error(
+                    "Failed to navigate to thread: \(error.localizedDescription, privacy: .public)"
+                )
             }
         }
 
-        // Bring window to front
+        // Bring window to front (including restoring from Dock if minimized)
         NSApp.activate(ignoringOtherApps: true)
-        view.window?.makeKeyAndOrderFront(nil)
+        if let window = view.window {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 }
 
@@ -437,8 +381,19 @@ extension ViewController: WKScriptMessageHandler {
 
         case "log":
             if let logMessage = body["message"] as? String {
-                print("[Goofy JS] \(logMessage)")
+                WebViewHelpers.logger.info("[Goofy JS] \(logMessage, privacy: .public)")
             }
+
+        case "theme":
+            if let backgroundColor = body["backgroundColor"] as? String {
+                applyTheme(backgroundColor: backgroundColor)
+            }
+
+        case "startWindowDrag":
+            chromeController.startWindowDrag()
+
+        case "toggleWindowZoom":
+            chromeController.toggleWindowZoom()
 
         default:
             break
@@ -459,63 +414,86 @@ extension ViewController: WKNavigationDelegate {
             return
         }
 
-        // Handle blob URLs as downloads
-        if url.scheme == "blob" {
-            decisionHandler(.download)
-            return
-        }
-
-        // Allow facebook.com/messages and Facebook internal domains in the main webview
-        let host = url.host ?? ""
-        if host.contains("facebook.com") && url.path.hasPrefix("/messages") ||
-           host.contains("fbsbx.com") || host.contains("fbcdn.net") {
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        switch GoofyPolicy.mainNavigationDecision(
+            url: url,
+            isMainFrame: isMainFrame,
+            shouldPerformDownload: navigationAction.shouldPerformDownload,
+            isAuthenticated: isAuthenticated
+        ) {
+        case .allow:
             decisionHandler(.allow)
-            return
-        }
-
-        // Before login, silently cancel all other navigations (login redirects)
-        if !isAuthenticated {
+        case .download:
+            decisionHandler(.download)
+        case .openExternally:
+            WebViewHelpers.openExternalURL(url)
             decisionHandler(.cancel)
-            return
+        case .requireLogin:
+            isAuthenticated = false
+            decisionHandler(.cancel)
+            if safariLoginController == nil {
+                loginWithSafari(nil)
+            }
+        case .cancel:
+            decisionHandler(.cancel)
         }
+    }
 
-        // After login, open non-messages URLs externally
-        if let scheme = url.scheme, ["http", "https"].contains(scheme) {
-            NSWorkspace.shared.open(url)
-        }
-        decisionHandler(.cancel)
+    func webView(
+        _ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload
+    ) {
+        download.delegate = self
+    }
+
+    func webView(
+        _ webView: WKWebView, navigationResponse: WKNavigationResponse,
+        didBecome download: WKDownload
+    ) {
+        download.delegate = self
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url else { return }
-        print("Page finished loading: \(url.absoluteString)")
+        reloadController?.didFinishNavigation()
+        WebViewHelpers.logger.info(
+            "Page finished loading (messages=\(GoofyPolicy.shouldReloadCurrentURLInPlace(url), privacy: .public)): \(url.absoluteString)"
+        )
+        chromeController.applyLayoutToWebView()
 
-        guard url.host?.contains("facebook.com") == true,
-              safariLoginController == nil else { return }
+        guard GoofyPolicy.isHTTPS(url),
+            GoofyPolicy.hostMatches(url.host, domains: ["facebook.com"]),
+            safariLoginController == nil
+        else { return }
 
         // Check if the user is authenticated; if not, open Safari login
-        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
-            let authenticated = cookies.contains { $0.domain.contains("facebook.com") && $0.name == "c_user" }
-            DispatchQueue.main.async {
-                if authenticated {
-                    self?.isAuthenticated = true
-                } else {
-                    print("[Goofy] Not authenticated, opening Safari login window")
-                    self?.loginWithSafari(nil)
-                }
+        WebViewHelpers.hasFacebookAuthCookie { [weak self] authenticated in
+            if authenticated {
+                self?.isAuthenticated = true
+            } else {
+                WebViewHelpers.logger.info(
+                    "[Goofy] Not authenticated, opening Safari login window")
+                self?.loginWithSafari(nil)
             }
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        print("Navigation failed: \(error.localizedDescription)")
+        WebViewHelpers.logger.error(
+            "Navigation failed: \(error.localizedDescription, privacy: .public)")
+        reloadController?.didFailNavigation(error)
     }
 
     func webView(
         _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
-        print("Provisional navigation failed: \(error.localizedDescription)")
+        WebViewHelpers.logger.error(
+            "Provisional navigation failed: \(error.localizedDescription, privacy: .public)")
+        reloadController?.didFailNavigation(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        reloadController?.handleWebContentProcessTerminated()
     }
 }
 
@@ -527,11 +505,7 @@ extension ViewController: WKUIDelegate {
         _ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void
     ) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-        completionHandler()
+        WebViewHelpers.presentJavaScriptAlert(message: message, completionHandler: completionHandler)
     }
 
     // Handle JavaScript confirms
@@ -539,11 +513,8 @@ extension ViewController: WKUIDelegate {
         _ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void
     ) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        WebViewHelpers.presentJavaScriptConfirm(
+            message: message, completionHandler: completionHandler)
     }
 
     // Handle file upload picker
@@ -567,22 +538,14 @@ extension ViewController: WKUIDelegate {
         for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         if let url = navigationAction.request.url {
-            if url.scheme == "blob" {
+            if url.scheme?.lowercased() == "blob" {
                 // Load in current webview so decidePolicyFor can handle it as .download
                 webView.load(navigationAction.request)
             } else {
-                NSWorkspace.shared.open(url)
+                WebViewHelpers.openExternalURL(url)
             }
         }
         return nil
-    }
-
-    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        download.delegate = self
-    }
-
-    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        download.delegate = self
     }
 
     // Handle camera/microphone permission requests
@@ -593,8 +556,9 @@ extension ViewController: WKUIDelegate {
         type: WKMediaCaptureType,
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
-        // Only allow for messenger.com and facebook.com
-        guard origin.host.contains("messenger.com") || origin.host.contains("facebook.com") else {
+        // Only allow HTTPS origins on messenger.com and facebook.com
+        guard GoofyPolicy.isAllowedMediaCaptureOrigin(protocol: origin.protocol, host: origin.host)
+        else {
             decisionHandler(.deny)
             return
         }
@@ -613,95 +577,104 @@ extension ViewController: WKUIDelegate {
             }
         }()
 
-        // Check and request permissions for all required media types
-        checkAndRequestPermissions(for: mediaTypes) { allGranted in
-            DispatchQueue.main.async {
-                if allGranted {
-                    decisionHandler(.grant)
-                } else {
-                    decisionHandler(.deny)
-                    self.showPermissionDeniedAlert(for: type)
-                }
+        guard !mediaTypes.isEmpty else {
+            decisionHandler(.deny)
+            return
+        }
+
+        // Check and request permissions sequentially on the main actor to avoid races
+        Task { @MainActor in
+            let deniedTypes = await self.requestMediaPermissions(for: mediaTypes)
+            if deniedTypes.isEmpty {
+                decisionHandler(.grant)
+            } else {
+                decisionHandler(.deny)
+                self.showPermissionDeniedAlert(for: deniedTypes)
             }
         }
     }
 
-    private func checkAndRequestPermissions(
-        for mediaTypes: [AVMediaType],
-        completion: @escaping (Bool) -> Void
-    ) {
-        let group = DispatchGroup()
-        var allGranted = true
+    private func requestMediaPermissions(for mediaTypes: [AVMediaType]) async -> [AVMediaType] {
+        var deniedTypes: [AVMediaType] = []
 
         for mediaType in mediaTypes {
-            group.enter()
-
             let status = AVCaptureDevice.authorizationStatus(for: mediaType)
-
             switch status {
             case .authorized:
-                group.leave()
-
+                break
             case .notDetermined:
-                AVCaptureDevice.requestAccess(for: mediaType) { granted in
-                    if !granted {
-                        allGranted = false
-                    }
-                    group.leave()
+                let granted = await AVCaptureDevice.requestAccess(for: mediaType)
+                if !granted {
+                    deniedTypes.append(mediaType)
                 }
-
             case .denied, .restricted:
-                allGranted = false
-                group.leave()
-
+                deniedTypes.append(mediaType)
             @unknown default:
-                allGranted = false
-                group.leave()
+                deniedTypes.append(mediaType)
             }
         }
 
-        group.notify(queue: .main) {
-            completion(allGranted)
+        return deniedTypes
+    }
+
+    struct PermissionDeniedAlertInfo: Equatable {
+        let deviceName: String
+        let settingsPane: String?
+        let urlString: String
+    }
+
+    static func permissionDeniedAlertInfo(for deniedTypes: [AVMediaType])
+        -> PermissionDeniedAlertInfo
+    {
+        let needsCamera = deniedTypes.contains(.video)
+        let needsMicrophone = deniedTypes.contains(.audio)
+
+        if needsCamera && needsMicrophone {
+            return PermissionDeniedAlertInfo(
+                deviceName: "camera and microphone",
+                settingsPane: "Camera and Microphone",
+                urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+            )
+        } else if needsMicrophone {
+            return PermissionDeniedAlertInfo(
+                deviceName: "microphone",
+                settingsPane: "Microphone",
+                urlString:
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            )
+        } else if needsCamera {
+            return PermissionDeniedAlertInfo(
+                deviceName: "camera",
+                settingsPane: "Camera",
+                urlString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+            )
+        } else {
+            return PermissionDeniedAlertInfo(
+                deviceName: "media device",
+                settingsPane: nil,
+                urlString: "x-apple.systempreferences:com.apple.preference.security"
+            )
         }
     }
 
-    private func showPermissionDeniedAlert(for type: WKMediaCaptureType) {
+    private func showPermissionDeniedAlert(for deniedTypes: [AVMediaType]) {
+        let info = Self.permissionDeniedAlertInfo(for: deniedTypes)
         let alert = NSAlert()
 
-        let deviceName: String
-        switch type {
-        case .camera:
-            deviceName = "camera"
-        case .microphone:
-            deviceName = "microphone"
-        case .cameraAndMicrophone:
-            deviceName = "camera and microphone"
-        @unknown default:
-            deviceName = "media device"
+        alert.messageText = "\(info.deviceName.capitalized) Access Required"
+        if let settingsPane = info.settingsPane {
+            alert.informativeText =
+                "Goofy needs \(info.deviceName) access for calls. Please enable it in System Settings > Privacy & Security > \(settingsPane)."
+        } else {
+            alert.informativeText =
+                "Goofy needs \(info.deviceName) access for calls. Please enable it in System Settings > Privacy & Security."
         }
-
-        alert.messageText = "\(deviceName.capitalized) Access Required"
-        alert.informativeText =
-            "Goofy needs \(deviceName) access for calls. Please enable it in System Settings > Privacy & Security > \(type == .microphone ? "Microphone" : "Camera")."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Open System Settings")
         alert.addButton(withTitle: "Cancel")
 
         if alert.runModal() == .alertFirstButtonReturn {
-            let urlString: String
-            switch type {
-            case .camera:
-                urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
-            case .microphone:
-                urlString =
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-            case .cameraAndMicrophone:
-                urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
-            @unknown default:
-                urlString = "x-apple.systempreferences:com.apple.preference.security"
-            }
-
-            if let url = URL(string: urlString) {
+            if let url = URL(string: info.urlString) {
                 NSWorkspace.shared.open(url)
             }
         }
@@ -711,16 +684,67 @@ extension ViewController: WKUIDelegate {
 // MARK: - WKDownloadDelegate
 
 extension ViewController: WKDownloadDelegate {
-    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
-                  suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+    @discardableResult
+    static func prepareDownloadDestination(at url: URL) throws -> URL? {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+
+        do {
+            var trashedURL: NSURL?
+            try FileManager.default.trashItem(at: url, resultingItemURL: &trashedURL)
+            return trashedURL as URL?
+        } catch let error as NSError
+            where error.domain == NSCocoaErrorDomain && error.code == NSFeatureUnsupportedError
+        {
+            try FileManager.default.removeItem(at: url)
+            return nil
+        }
+    }
+
+    func download(
+        _ download: WKDownload, decideDestinationUsing response: URLResponse,
+        suggestedFilename: String, completionHandler: @escaping (URL?) -> Void
+    ) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = suggestedFilename
         panel.canCreateDirectories = true
-        if panel.runModal() == .OK {
-            completionHandler(panel.url)
-        } else {
+        guard panel.runModal() == .OK, let url = panel.url else {
             completionHandler(nil)
+            return
         }
+
+        do {
+            try Self.prepareDownloadDestination(at: url)
+        } catch {
+            WebViewHelpers.logger.error(
+                "Failed to replace existing file: \(error.localizedDescription, privacy: .public)")
+            let alert = NSAlert()
+            alert.messageText = "Could Not Replace File"
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            completionHandler(nil)
+            return
+        }
+
+        completionHandler(url)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
+        WebViewHelpers.logger.error(
+            "Download failed: \(error.localizedDescription, privacy: .public)")
+        let alert = NSAlert()
+        alert.messageText = "Download Failed"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 }
 
@@ -747,26 +771,5 @@ extension ViewController: UNUserNotificationCenterDelegate {
             navigateToThread(threadKey: threadKey)
         }
         completionHandler()
-    }
-}
-
-// MARK: - Custom WebView
-
-/// WKWebView subclass that passes through mouse events in the titlebar drag area
-/// so the window can be dragged. The drag area is taller on the left side (55px for
-/// the first 200px) when the window is wide enough (664px+), to cover the inset
-/// traffic light buttons. Otherwise it's a uniform 18px strip.
-class GoofyWebView: WKWebView {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        let dragHeight: CGFloat
-        if bounds.width >= 664 && point.x <= 200 {
-            dragHeight = 55
-        } else {
-            dragHeight = 18
-        }
-        if point.y > bounds.height - dragHeight {
-            return nil
-        }
-        return super.hitTest(point)
     }
 }

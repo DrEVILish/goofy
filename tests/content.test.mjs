@@ -1,0 +1,2055 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const contentScript = fs.readFileSync(
+  path.join(__dirname, "../goofy/content.js"),
+  "utf8",
+);
+
+function createFakeEnvironment({
+  origin = "https://www.facebook.com",
+  inboxSelected = true,
+  tablistPresent = true,
+  threads = [],
+  gridPresent = true,
+  newMessageLinkPresent = false,
+  searchInputPresent = false,
+  hasWebkit = true,
+  surfaceElements = null,
+  allElements = null,
+  documentElement = null,
+  body = {},
+  computedStyles = null,
+  prefersDark = true,
+  enableMatchMedia = false,
+  markedHeaders = null,
+  enableEvents = false,
+  enableWindowEvents = false,
+} = {}) {
+  const messages = [];
+  const observers = [];
+  const intervals = [];
+  const timeouts = [];
+  const mediaListeners = [];
+  const docListeners = [];
+  const windowListeners = [];
+  let selectionClearedCount = 0;
+  let nextTimerId = 1;
+  let currentInboxSelected = inboxSelected;
+  let currentTablistPresent = tablistPresent;
+  let currentThreads = threads;
+  let currentGridPresent = gridPresent;
+  let currentNewMessageLinkPresent = newMessageLinkPresent;
+  let currentSearchInputPresent = searchInputPresent;
+  let currentPrefersDark = prefersDark;
+  let newMessageClicked = false;
+  let searchClicked = false;
+  let searchFocused = false;
+  const gridElement = { id: "grid" };
+
+  const makeLink = (t) => {
+    let clicked = false;
+    t._clicked = () => clicked;
+    return {
+      getAttribute(attr) {
+        return attr === "href" ? t.href : null;
+      },
+      click() {
+        clicked = true;
+      },
+      querySelector(sel) {
+        if (sel === "span.xlyipyv") {
+          return t.name == null ? null : { textContent: t.name };
+        }
+        if (sel === "div.xi81zsa span") {
+          if (t.noXi81zsa) return null;
+          return t.snippetNode ?? {
+            childNodes: [{ nodeType: 3, textContent: t.snippet ?? "" }],
+          };
+        }
+        if (sel === '[role="button"] .x1spa7qu') {
+          return t.unread ? {} : null;
+        }
+        if (sel === "svg.x14rh7hd") {
+          return t.muted ? {} : null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "span.xlyipyv") {
+          const titleNode = t.name == null ? null : { textContent: t.name };
+          if (t.noXi81zsa) {
+            const snippetNode = t.snippetNode ?? {
+              childNodes: [{ nodeType: 3, textContent: t.snippet ?? "" }],
+            };
+            return [titleNode ?? { textContent: "" }, snippetNode];
+          }
+          return titleNode ? [titleNode] : [];
+        }
+        return [];
+      },
+    };
+  };
+
+  const document = {
+    body,
+    ...(documentElement ? { documentElement } : {}),
+    ...(enableEvents
+      ? {
+          addEventListener(type, fn, capture) {
+            docListeners.push({ type, fn, capture: Boolean(capture) });
+          },
+          removeEventListener(type, fn, capture) {
+            const idx = docListeners.findIndex(
+              (l) =>
+                l.type === type &&
+                l.fn === fn &&
+                l.capture === Boolean(capture),
+            );
+            if (idx >= 0) docListeners.splice(idx, 1);
+          },
+        }
+      : {}),
+    contains(el) {
+      return currentGridPresent && el === gridElement;
+    },
+    querySelector(sel) {
+      if (surfaceElements && sel in surfaceElements) {
+        return surfaceElements[sel];
+      }
+      if (sel === '[role="tablist"] [role="tab"]') {
+        if (!currentTablistPresent) return null;
+        return {
+          getAttribute(attr) {
+            return attr === "aria-selected"
+              ? String(currentInboxSelected)
+              : null;
+          },
+        };
+      }
+      if (sel === '[role="navigation"] [role="grid"]') {
+        return currentGridPresent ? gridElement : null;
+      }
+      if (sel === 'a[href="/messages/new/"]') {
+        return currentNewMessageLinkPresent
+          ? {
+              click() {
+                newMessageClicked = true;
+              },
+            }
+          : null;
+      }
+      if (sel === '[role="navigation"] input[type="search"]') {
+        return currentSearchInputPresent
+          ? {
+              click() {
+                searchClicked = true;
+              },
+              focus() {
+                searchFocused = true;
+              },
+            }
+          : null;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (allElements && sel in allElements) {
+        return allElements[sel];
+      }
+      if (sel === '[data-goofy-header="true"]') {
+        return markedHeaders ? markedHeaders() : [];
+      }
+      if (
+        sel === '[role="navigation"] header' ||
+        sel === '[role="navigation"] h1' ||
+        sel === '[role="navigation"] h2' ||
+        sel === '[role="navigation"] [role="heading"]'
+      ) {
+        if (surfaceElements && sel in surfaceElements) {
+          return surfaceElements[sel] ? [surfaceElements[sel]] : [];
+        }
+        return [];
+      }
+      if (sel === '[role="navigation"]') {
+        if (surfaceElements && sel in surfaceElements) {
+          return surfaceElements[sel] ? [surfaceElements[sel]] : [];
+        }
+        return [];
+      }
+      if (sel === '[role="navigation"] [role="grid"]') {
+        if (surfaceElements && sel in surfaceElements) {
+          return surfaceElements[sel] ? [surfaceElements[sel]] : [];
+        }
+        return currentGridPresent ? [gridElement] : [];
+      }
+      if (sel === '[role="tablist"] [role="tab"]') {
+        if (surfaceElements && sel in surfaceElements) {
+          return surfaceElements[sel] ? [surfaceElements[sel]] : [];
+        }
+        if (!currentTablistPresent) return [];
+        return [
+          {
+            getAttribute(attr) {
+              return attr === "aria-selected"
+                ? String(currentInboxSelected)
+                : null;
+            },
+          },
+        ];
+      }
+      if (sel === '[role="navigation"] [role="row"] [role="button"] .x1spa7qu') {
+        return currentThreads.filter((t) => t.unread).map(() => ({}));
+      }
+      if (
+        sel === '[role="navigation"] [role="row"] a' ||
+        sel === "a[href]"
+      ) {
+        return currentThreads.map(makeLink);
+      }
+      throw new Error(`Unexpected selector: ${sel}`);
+    },
+  };
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.disconnected = false;
+      this.observed = null;
+      this.targets = [];
+      observers.push(this);
+    }
+    observe(target, options) {
+      this.observed = { target, options };
+      this.targets.push({ target, options });
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    fire() {
+      if (!this.disconnected) this.cb();
+    }
+  }
+
+  const location = { origin, href: `${origin}/messages/` };
+  const window = {
+    __GOOFY_DISABLE_AUTO_INIT: true,
+    location,
+    getSelection() {
+      return {
+        removeAllRanges() {
+          selectionClearedCount += 1;
+        },
+      };
+    },
+    ...(enableWindowEvents
+      ? {
+          addEventListener(type, fn, capture) {
+            windowListeners.push({ type, fn, capture: Boolean(capture) });
+          },
+          removeEventListener(type, fn, capture) {
+            const idx = windowListeners.findIndex(
+              (l) =>
+                l.type === type &&
+                l.fn === fn &&
+                l.capture === Boolean(capture),
+            );
+            if (idx >= 0) windowListeners.splice(idx, 1);
+          },
+        }
+      : {}),
+    ...(enableMatchMedia
+      ? {
+          matchMedia(query) {
+            return {
+              media: query,
+              matches: currentPrefersDark,
+              addEventListener(event, fn) {
+                if (event === "change") mediaListeners.push(fn);
+              },
+              removeEventListener(event, fn) {
+                if (event === "change") {
+                  const idx = mediaListeners.indexOf(fn);
+                  if (idx >= 0) mediaListeners.splice(idx, 1);
+                }
+              },
+            };
+          },
+        }
+      : {}),
+    ...(hasWebkit
+      ? {
+          webkit: {
+            messageHandlers: {
+              goofy: {
+                postMessage(msg) {
+                  messages.push(JSON.parse(JSON.stringify(msg)));
+                },
+              },
+            },
+          },
+        }
+      : {}),
+  };
+
+  const context = vm.createContext({
+    window,
+    document,
+    ...(computedStyles
+      ? {
+          getComputedStyle(el) {
+            return typeof computedStyles === "function"
+              ? computedStyles(el)
+              : (computedStyles.get(el) ?? { backgroundColor: "transparent" });
+          },
+        }
+      : {}),
+    Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
+    MutationObserver: FakeMutationObserver,
+    URL,
+    console: { log() {} },
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timeouts.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = timeouts.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    setInterval(fn, ms) {
+      const id = nextTimerId++;
+      intervals.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearInterval(id) {
+      const entry = intervals.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+  });
+
+  vm.runInContext(contentScript, context);
+
+  return {
+    goofy: window.__GOOFY,
+    messages,
+    observers,
+    location,
+    timeouts,
+    intervals,
+    setInboxSelected(value) {
+      currentInboxSelected = value;
+    },
+    setTablistPresent(value) {
+      currentTablistPresent = value;
+    },
+    setThreads(nextThreads) {
+      currentThreads = nextThreads;
+    },
+    setGridPresent(value) {
+      currentGridPresent = value;
+    },
+    setNewMessageLinkPresent(value) {
+      currentNewMessageLinkPresent = value;
+    },
+    setSearchInputPresent(value) {
+      currentSearchInputPresent = value;
+    },
+    getActionState() {
+      return { newMessageClicked, searchClicked, searchFocused };
+    },
+    getMediaListenerCount() {
+      return mediaListeners.length;
+    },
+    getDocListenerCount() {
+      return docListeners.length;
+    },
+    getWindowListenerCount() {
+      return windowListeners.length;
+    },
+    getSelectionClearedCount() {
+      return selectionClearedCount;
+    },
+    dispatchDocEvent(type, event) {
+      for (const l of [...docListeners]) {
+        if (l.type === type) l.fn(event);
+      }
+    },
+    dispatchWindowEvent(type, event = {}) {
+      for (const l of [...windowListeners]) {
+        if (l.type === type) l.fn(event);
+      }
+    },
+    dispatchDocClick(target) {
+      for (const l of [...docListeners]) {
+        if (l.type === "click") l.fn({ target });
+      }
+    },
+    triggerMediaChange(nextPrefersDark) {
+      currentPrefersDark = nextPrefersDark;
+      for (const listener of [...mediaListeners]) {
+        listener({ matches: nextPrefersDark });
+      }
+    },
+    flushTimeouts() {
+      const pending = timeouts.splice(0).filter((t) => !t.cleared);
+      for (const t of pending) t.fn();
+    },
+    runIntervals() {
+      for (const i of [...intervals]) {
+        if (!i.cleared) i.fn();
+      }
+    },
+  };
+}
+
+function notifications(messages) {
+  return messages.filter((m) => m.type === "notification");
+}
+
+function badges(messages) {
+  return messages.filter((m) => m.type === "badge");
+}
+
+test("init enables characterData, debounces callbacks, and baselines snapshots on setup", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "old", unread: true },
+    ],
+  });
+
+  const handle = env.goofy.init();
+  assert.equal(env.observers.length, 2);
+  assert.equal(env.observers[0].observed.options.characterData, true);
+  // First setup silenced existing unread thread and recorded baseline
+  assert.equal(notifications(env.messages).length, 0);
+  assert.deepEqual(badges(env.messages), [{ type: "badge", count: 1 }]);
+
+  // First new message at position 0 must notify immediately after debounce
+  env.setThreads([
+    { href: "/messages/t/2", name: "Bob", snippet: "hi!", unread: true },
+    { href: "/messages/t/1", name: "Alice", snippet: "old", unread: true },
+  ]);
+  env.observers[0].fire();
+  env.observers[0].fire();
+  assert.equal(notifications(env.messages).length, 0);
+  env.flushTimeouts();
+
+  assert.deepEqual(notifications(env.messages), [
+    {
+      type: "notification",
+      title: "Bob",
+      body: "hi!",
+      threadKey: "/messages/t/2",
+    },
+  ]);
+
+  // Follow-up text-only snippet change on already-unread top chat notifies
+  env.setThreads([
+    { href: "/messages/t/2", name: "Bob", snippet: "second msg", unread: true },
+    { href: "/messages/t/1", name: "Alice", snippet: "old", unread: true },
+  ]);
+  env.observers[0].fire();
+  env.flushTimeouts();
+
+  assert.equal(notifications(env.messages).length, 2);
+  assert.equal(notifications(env.messages)[1].body, "second msg");
+
+  handle.disconnect();
+  assert.equal(env.observers[0].disconnected, true);
+  assert.equal(env.observers[1].disconnected, true);
+  assert.equal(env.intervals.every((i) => i.cleared), true);
+});
+
+test("muted threads and ignored prefixes do not notify", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Group", snippet: "old", unread: false, muted: true },
+      { href: "/messages/t/2", name: "Carol", snippet: "old", unread: false },
+      { href: "/messages/t/3", name: "Dave", snippet: "old", unread: false },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+
+  env.setThreads([
+    { href: "/messages/t/1", name: "Group", snippet: "noisy", unread: true, muted: true },
+    { href: "/messages/t/2", name: "Carol", snippet: "You: hey", unread: true },
+    { href: "/messages/t/3", name: "Dave", snippet: "You sent an attachment.", unread: true },
+  ]);
+  env.goofy.checkForNewMessages();
+
+  assert.equal(notifications(env.messages).length, 0);
+});
+
+test("getTextWithImageAlts maps emojis and skips screen-reader spans", () => {
+  const env = createFakeEnvironment();
+  const makeEl = ({ tagName = "SPAN", classes = [], alt = "", childNodes = [] }) => ({
+    nodeType: 1,
+    tagName,
+    alt,
+    classList: { contains: (c) => classes.includes(c) },
+    childNodes,
+  });
+
+  const node = makeEl({
+    childNodes: [
+      makeEl({ classes: ["x1i1rx1s"], childNodes: [{ nodeType: 3, textContent: "Unread: " }] }),
+      { nodeType: 3, textContent: "Hello " },
+      makeEl({ tagName: "IMG", alt: "(Y)" }),
+      makeEl({ tagName: "IMG", alt: "❤" }),
+      makeEl({ tagName: "IMG", alt: "😊" }),
+    ],
+  });
+
+  assert.equal(env.goofy.getTextWithImageAlts(node), "Hello 👍❤️😊");
+});
+
+test("non-Inbox tabs suppress both badge updates and notifications", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "hi", unread: false },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+  env.goofy.updateBadgeCount();
+  assert.equal(badges(env.messages).length, 1);
+
+  env.setInboxSelected(false);
+  env.setThreads([
+    { href: "/messages/t/archived", name: "Old Chat", snippet: "old unread", unread: true },
+  ]);
+  env.goofy.checkForNewMessages();
+  env.goofy.updateBadgeCount();
+
+  assert.equal(notifications(env.messages).length, 0);
+  assert.equal(badges(env.messages).length, 1);
+});
+
+test("updateBadgeCount deduplicates identical badge counts", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "hi", unread: true },
+    ],
+  });
+
+  env.goofy.updateBadgeCount();
+  env.goofy.updateBadgeCount();
+  assert.deepEqual(badges(env.messages), [{ type: "badge", count: 1 }]);
+
+  env.setThreads([
+    { href: "/messages/t/1", name: "Alice", snippet: "hi", unread: true },
+    { href: "/messages/t/2", name: "Bob", snippet: "yo", unread: true },
+  ]);
+  env.goofy.updateBadgeCount();
+  env.goofy.updateBadgeCount();
+  assert.deepEqual(badges(env.messages), [
+    { type: "badge", count: 1 },
+    { type: "badge", count: 2 },
+  ]);
+});
+
+test("navigateToThread clicks exact match with special chars and blocks unsafe targets", () => {
+  const specialHref = '/messages/t/123" onerror="x\\y';
+  const threads = [
+    { href: specialHref, name: "Special", snippet: "hi", unread: false },
+  ];
+  const env = createFakeEnvironment({ threads });
+
+  env.goofy.navigateToThread(specialHref);
+  assert.equal(threads[0]._clicked(), true);
+
+  // Relative /messages/ fallback without DOM match navigates safely
+  env.goofy.navigateToThread("/messages/t/999/");
+  assert.equal(env.location.href, "https://www.facebook.com/messages/t/999/");
+
+  // Absolute same-origin /messages/ URL is allowed
+  env.goofy.navigateToThread("https://www.facebook.com/messages/t/555/");
+  assert.equal(env.location.href, "https://www.facebook.com/messages/t/555/");
+
+  // Unsafe schemes, external origins, and non-/messages/ paths are ignored
+  env.goofy.navigateToThread("javascript:alert(1)");
+  assert.equal(env.location.href, "https://www.facebook.com/messages/t/555/");
+
+  env.goofy.navigateToThread("https://evil.com/messages/t/1");
+  assert.equal(env.location.href, "https://www.facebook.com/messages/t/555/");
+
+  env.goofy.navigateToThread("/settings");
+  assert.equal(env.location.href, "https://www.facebook.com/messages/t/555/");
+});
+
+test("observe re-attaches when the grid element is removed", () => {
+  const env = createFakeEnvironment({
+    threads: [{ href: "/messages/t/1", name: "Alice", snippet: "hi", unread: true }],
+  });
+  const handle = env.goofy.init();
+  assert.equal(env.observers.length, 2);
+
+  env.setGridPresent(false);
+  env.runIntervals();
+  assert.equal(env.observers[0].disconnected, true);
+  assert.equal(env.goofy.threadSnapshots, null);
+  assert.equal(env.goofy.lastBadgeCount, null);
+
+  env.setGridPresent(true);
+  env.flushTimeouts();
+  assert.equal(env.observers.length, 3);
+  assert.deepEqual(badges(env.messages), [
+    { type: "badge", count: 1 },
+    { type: "badge", count: 1 },
+  ]);
+
+  handle.disconnect();
+  assert.equal(env.observers[1].disconnected, true);
+  assert.equal(env.observers[2].disconnected, true);
+});
+
+test("empty initial grid baselines on delayed first render before notifying on next message", () => {
+  const env = createFakeEnvironment({ threads: [] });
+  const handle = env.goofy.init();
+  assert.equal(env.goofy.threadSnapshots, null);
+  assert.equal(notifications(env.messages).length, 0);
+
+  // First render populates existing unread thread -> firstRun silences it
+  env.setThreads([
+    { href: "/messages/t/initial", name: "Alice", snippet: "old unread", unread: true },
+  ]);
+  env.observers[0].fire();
+  env.flushTimeouts();
+  assert.equal(notifications(env.messages).length, 0);
+  assert.deepEqual(badges(env.messages), [
+    { type: "badge", count: 0 },
+    { type: "badge", count: 1 },
+  ]);
+
+  // Next mutation introduces a real new unread message -> notifies
+  env.setThreads([
+    { href: "/messages/t/new", name: "Bob", snippet: "new msg", unread: true },
+    { href: "/messages/t/initial", name: "Alice", snippet: "old unread", unread: true },
+  ]);
+  env.observers[0].fire();
+  env.flushTimeouts();
+  assert.deepEqual(notifications(env.messages), [
+    {
+      type: "notification",
+      title: "Bob",
+      body: "new msg",
+      threadKey: "/messages/t/new",
+    },
+  ]);
+
+  handle.disconnect();
+});
+
+test("missing tablist suppresses badge updates and notifications", () => {
+  const env = createFakeEnvironment({
+    tablistPresent: false,
+    threads: [
+      { href: "/messages/t/req1", name: "Stranger", snippet: "hi", unread: true },
+    ],
+  });
+
+  assert.equal(env.goofy.isInboxActive(), false);
+  env.goofy.updateBadgeCount();
+  env.goofy.checkForNewMessages();
+  assert.equal(badges(env.messages).length, 0);
+  assert.equal(notifications(env.messages).length, 0);
+});
+
+test("unread transition at non-zero index with missing name emits empty string title", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/0", name: "Alice", snippet: "top", unread: false },
+      { href: "/messages/t/1", name: null, snippet: "before", unread: false },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+
+  env.setThreads([
+    { href: "/messages/t/0", name: "Alice", snippet: "top", unread: false },
+    { href: "/messages/t/1", name: null, snippet: "after", unread: true },
+  ]);
+  env.goofy.checkForNewMessages();
+
+  assert.deepEqual(notifications(env.messages), [
+    {
+      type: "notification",
+      title: "",
+      body: "after",
+      threadKey: "/messages/t/1",
+    },
+  ]);
+});
+
+test("newMessage and focusSearch click DOM elements or fall back safely", () => {
+  const envWithLink = createFakeEnvironment({
+    newMessageLinkPresent: true,
+    searchInputPresent: true,
+  });
+  envWithLink.goofy.newMessage();
+  envWithLink.goofy.focusSearch();
+  assert.deepEqual(envWithLink.getActionState(), {
+    newMessageClicked: true,
+    searchClicked: true,
+    searchFocused: true,
+  });
+
+  const envFallback = createFakeEnvironment({
+    newMessageLinkPresent: false,
+    searchInputPresent: false,
+  });
+  envFallback.goofy.newMessage();
+  assert.equal(envFallback.location.href, "/messages/new/");
+  envFallback.goofy.focusSearch();
+  assert.deepEqual(envFallback.getActionState(), {
+    newMessageClicked: false,
+    searchClicked: false,
+    searchFocused: false,
+  });
+});
+
+test("navigateToThread ignores protocol-relative, empty, null, and malformed URLs", () => {
+  const env = createFakeEnvironment();
+  const initialHref = env.location.href;
+
+  env.goofy.navigateToThread("//evil.com/messages/t/1");
+  assert.equal(env.location.href, initialHref);
+
+  env.goofy.navigateToThread("");
+  assert.equal(env.location.href, initialHref);
+
+  env.goofy.navigateToThread(null);
+  assert.equal(env.location.href, initialHref);
+
+  env.goofy.navigateToThread("http://[::1");
+  assert.equal(env.location.href, initialHref);
+});
+
+test("observe retries when grid is initially missing and baselines once mounted", () => {
+  const env = createFakeEnvironment({
+    gridPresent: false,
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "existing", unread: true },
+    ],
+  });
+  const handle = env.goofy.init();
+  assert.equal(env.observers.length, 1);
+  assert.equal(env.timeouts.length, 1);
+
+  env.setGridPresent(true);
+  env.flushTimeouts();
+  assert.equal(env.observers.length, 2);
+  assert.equal(notifications(env.messages).length, 0);
+  assert.deepEqual(badges(env.messages), [{ type: "badge", count: 1 }]);
+
+  handle.disconnect();
+});
+
+test("getTextWithImageAlts returns empty string for null and undefined", () => {
+  const env = createFakeEnvironment();
+  assert.equal(env.goofy.getTextWithImageAlts(null), "");
+  assert.equal(env.goofy.getTextWithImageAlts(undefined), "");
+});
+
+test("getTextWithImageAlts recurses nested elements, handles missing img alt, and ignores comments", () => {
+  const env = createFakeEnvironment();
+  const makeEl = ({ tagName = "SPAN", classes = [], alt, childNodes = [] }) => ({
+    nodeType: 1,
+    tagName,
+    alt,
+    classList: { contains: (c) => classes.includes(c) },
+    childNodes,
+  });
+
+  const node = makeEl({
+    tagName: "DIV",
+    childNodes: [
+      makeEl({
+        tagName: "SPAN",
+        childNodes: [
+          makeEl({
+            tagName: "SPAN",
+            childNodes: [{ nodeType: 3, textContent: "Nested " }],
+          }),
+          makeEl({ tagName: "IMG", alt: "(Y)" }),
+        ],
+      }),
+      makeEl({ tagName: "IMG" }),
+      makeEl({ tagName: "IMG", alt: "" }),
+      { nodeType: 8, textContent: "ignored comment" },
+    ],
+  });
+
+  assert.equal(env.goofy.getTextWithImageAlts(node), "Nested 👍");
+});
+
+test("checkForNewMessages filters out rows with missing or empty href", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: null, name: "Null Link", snippet: "nope", unread: true },
+      { href: "", name: "Empty Link", snippet: "nope", unread: true },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+  assert.equal(env.goofy.threadSnapshots, null);
+  assert.equal(notifications(env.messages).length, 0);
+
+  // Mix valid row with invalid rows after baseline
+  env.setThreads([
+    { href: "/messages/t/ok", name: "Valid", snippet: "hi", unread: false },
+  ]);
+  env.goofy.checkForNewMessages();
+  env.setThreads([
+    { href: null, name: "Null Link", snippet: "nope", unread: true },
+    { href: "", name: "Empty Link", snippet: "nope", unread: true },
+    { href: "/messages/t/ok", name: "Valid", snippet: "hi", unread: false },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.equal(env.goofy.threadSnapshots.size, 1);
+  assert.equal(env.goofy.threadSnapshots.has(null), false);
+  assert.equal(env.goofy.threadSnapshots.has(""), false);
+  assert.equal(notifications(env.messages).length, 0);
+});
+
+test("checkForNewMessages does not duplicate notifications for unchanged unread snippet", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "initial", unread: false },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+
+  env.setThreads([
+    { href: "/messages/t/1", name: "Alice", snippet: "new!", unread: true },
+  ]);
+  env.goofy.checkForNewMessages();
+  env.goofy.checkForNewMessages();
+  env.goofy.checkForNewMessages();
+
+  assert.equal(notifications(env.messages).length, 1);
+});
+
+test("checkForNewMessages re-notifies when unread becomes read and unread again with same snippet", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "ping", unread: true },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 0);
+
+  env.setThreads([
+    { href: "/messages/t/1", name: "Alice", snippet: "ping", unread: false },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 0);
+
+  env.setThreads([
+    { href: "/messages/t/1", name: "Alice", snippet: "ping", unread: true },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 1);
+  assert.equal(notifications(env.messages)[0].body, "ping");
+});
+
+test("checkForNewMessages ignores unseen unread thread appearing at position > 0 after firstRun", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/top", name: "Top", snippet: "hi", unread: false },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+
+  env.setThreads([
+    { href: "/messages/t/top", name: "Top", snippet: "hi", unread: false },
+    { href: "/messages/t/older", name: "Older", snippet: "scrolled in", unread: true },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 0);
+});
+
+test("checkForNewMessages suppresses self-sent You: message behind screen-reader span", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "old", unread: false },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+
+  env.setThreads([
+    {
+      href: "/messages/t/1",
+      name: "Alice",
+      unread: true,
+      snippetNode: {
+        childNodes: [
+          {
+            nodeType: 1,
+            tagName: "SPAN",
+            classList: { contains: (c) => c === "x1i1rx1s" },
+            childNodes: [{ nodeType: 3, textContent: "Unread: " }],
+          },
+          { nodeType: 3, textContent: "You: hey" },
+        ],
+      },
+    },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 0);
+});
+
+test("checkForNewMessages handles empty thread list after snapshots exist without losing state", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "old", unread: false },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+  assert.equal(env.goofy.threadSnapshots.size, 1);
+
+  env.setThreads([]);
+  env.goofy.checkForNewMessages();
+  assert.equal(env.goofy.threadSnapshots.size, 1);
+
+  env.setThreads([
+    { href: "/messages/t/1", name: "Alice", snippet: "back", unread: true },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 1);
+  assert.equal(notifications(env.messages)[0].body, "back");
+});
+
+test("observe disconnect cancels pending debounced callback", () => {
+  const env = createFakeEnvironment({
+    threads: [{ href: "/messages/t/1", name: "Alice", snippet: "old", unread: false }],
+  });
+  let calls = 0;
+  const handle = env.goofy.observe(
+    '[role="navigation"] [role="grid"]',
+    () => {
+      calls += 1;
+    },
+    { debounceMs: 200 },
+  );
+
+  env.observers[0].fire();
+  assert.equal(calls, 0);
+  handle.disconnect();
+  env.flushTimeouts();
+  assert.equal(calls, 0);
+});
+
+test("observe disconnect cancels pending retry timer when element is missing", () => {
+  const env = createFakeEnvironment({ gridPresent: false });
+  const handle = env.goofy.init();
+  assert.equal(env.observers.length, 1);
+  assert.equal(env.timeouts.length, 1);
+
+  handle.disconnect();
+  env.setGridPresent(true);
+  env.flushTimeouts();
+  assert.equal(env.observers.length, 1);
+  assert.equal(env.observers[0].disconnected, true);
+});
+
+test("observe cancels pending debounced callback when observed element is removed", () => {
+  const env = createFakeEnvironment({
+    threads: [{ href: "/messages/t/1", name: "Alice", snippet: "old", unread: false }],
+  });
+  let calls = 0;
+  const handle = env.goofy.observe(
+    '[role="navigation"] [role="grid"]',
+    () => {
+      calls += 1;
+    },
+    { debounceMs: 200 },
+  );
+
+  env.observers[0].fire();
+  env.setGridPresent(false);
+  env.runIntervals();
+  env.flushTimeouts();
+  assert.equal(calls, 0);
+  handle.disconnect();
+});
+
+test("observe with debounceMs 0 invokes callback synchronously without scheduling timeout", () => {
+  const env = createFakeEnvironment({
+    threads: [{ href: "/messages/t/1", name: "Alice", snippet: "old", unread: false }],
+  });
+  let calls = 0;
+  const handle = env.goofy.observe(
+    '[role="navigation"] [role="grid"]',
+    () => {
+      calls += 1;
+    },
+    { debounceMs: 0 },
+  );
+
+  env.observers[0].fire();
+  assert.equal(calls, 1);
+  assert.equal(env.timeouts.length, 0);
+  handle.disconnect();
+});
+
+test("postToNative does not throw when window.webkit is absent", () => {
+  const env = createFakeEnvironment({ hasWebkit: false });
+  assert.doesNotThrow(() => {
+    env.goofy.postToNative({ type: "badge", count: 3 });
+    env.goofy.log("no webkit bridge");
+  });
+});
+
+test("navigateToThread rejects path traversal and /messages without slash, preserves query and hash", () => {
+  const env = createFakeEnvironment();
+  const initialHref = env.location.href;
+
+  env.goofy.navigateToThread("/messages/../settings");
+  assert.equal(env.location.href, initialHref);
+
+  env.goofy.navigateToThread("/messages");
+  assert.equal(env.location.href, initialHref);
+
+  env.goofy.navigateToThread("/messages/t/123?foo=1#bar");
+  assert.equal(env.location.href, "https://www.facebook.com/messages/t/123?foo=1#bar");
+});
+
+test("checkForNewMessages notifies for multiple simultaneous read->unread transitions and only pos 0 for unseen unread", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "old1", unread: false },
+      { href: "/messages/t/2", name: "Bob", snippet: "old2", unread: false },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+
+  env.setThreads([
+    { href: "/messages/t/1", name: "Alice", snippet: "new1", unread: true },
+    { href: "/messages/t/2", name: "Bob", snippet: "new2", unread: true },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.deepEqual(
+    notifications(env.messages).map((n) => n.threadKey),
+    ["/messages/t/1", "/messages/t/2"],
+  );
+
+  // Now introduce two brand-new unseen unread threads simultaneously
+  env.setThreads([
+    { href: "/messages/t/3", name: "Carol", snippet: "hi3", unread: true },
+    { href: "/messages/t/4", name: "Dave", snippet: "hi4", unread: true },
+    { href: "/messages/t/1", name: "Alice", snippet: "new1", unread: true },
+    { href: "/messages/t/2", name: "Bob", snippet: "new2", unread: true },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.deepEqual(
+    notifications(env.messages).map((n) => n.threadKey),
+    ["/messages/t/1", "/messages/t/2", "/messages/t/3"],
+  );
+});
+
+test("checkForNewMessages suppresses attachment prefix behind screen-reader span but notifies non-prefix You:", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "old", unread: false },
+      { href: "/messages/t/2", name: "Bob", snippet: "old", unread: false },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+
+  env.setThreads([
+    {
+      href: "/messages/t/1",
+      name: "Alice",
+      unread: true,
+      snippetNode: {
+        childNodes: [
+          {
+            nodeType: 1,
+            tagName: "SPAN",
+            classList: { contains: (c) => c === "x1i1rx1s" },
+            childNodes: [{ nodeType: 3, textContent: "Unread: " }],
+          },
+          { nodeType: 3, textContent: "You sent an attachment." },
+        ],
+      },
+    },
+    {
+      href: "/messages/t/2",
+      name: "Bob",
+      snippet: "Hey You: check this",
+      unread: true,
+    },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.deepEqual(notifications(env.messages), [
+    {
+      type: "notification",
+      title: "Bob",
+      body: "Hey You: check this",
+      threadKey: "/messages/t/2",
+    },
+  ]);
+});
+
+test("updateBadgeCount emits 2 then 0 and suppresses repeated zeros", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      { href: "/messages/t/1", name: "Alice", snippet: "hi", unread: true },
+      { href: "/messages/t/2", name: "Bob", snippet: "yo", unread: true },
+    ],
+  });
+  env.goofy.updateBadgeCount();
+
+  env.setThreads([
+    { href: "/messages/t/1", name: "Alice", snippet: "hi", unread: false },
+    { href: "/messages/t/2", name: "Bob", snippet: "yo", unread: false },
+  ]);
+  env.goofy.updateBadgeCount();
+  env.goofy.updateBadgeCount();
+
+  assert.deepEqual(badges(env.messages), [
+    { type: "badge", count: 2 },
+    { type: "badge", count: 0 },
+  ]);
+});
+
+test("navigateToThread ignores non-string inputs and clicks absolute same-origin DOM link", () => {
+  const absHref = "https://www.facebook.com/messages/t/abs1";
+  const threads = [
+    { href: absHref, name: "Abs", snippet: "hi", unread: false },
+  ];
+  const env = createFakeEnvironment({ threads });
+  const initialHref = env.location.href;
+
+  assert.doesNotThrow(() => {
+    env.goofy.navigateToThread(123);
+    env.goofy.navigateToThread({});
+  });
+  assert.equal(env.location.href, initialHref);
+
+  env.goofy.navigateToThread(absHref);
+  assert.equal(threads[0]._clicked(), true);
+});
+
+test("observe handles repeated removals and re-attachments with default null callbacks", () => {
+  const env = createFakeEnvironment({
+    threads: [{ href: "/messages/t/1", name: "Alice", snippet: "hi", unread: false }],
+  });
+  let calls = 0;
+  const handle = env.goofy.observe('[role="navigation"] [role="grid"]', () => {
+    calls += 1;
+  });
+  assert.equal(env.observers.length, 1);
+
+  for (let i = 0; i < 2; i += 1) {
+    env.setGridPresent(false);
+    env.runIntervals();
+    env.setGridPresent(true);
+    env.flushTimeouts();
+  }
+
+  assert.equal(env.observers.length, 3);
+  assert.equal(env.observers[0].disconnected, true);
+  assert.equal(env.observers[1].disconnected, true);
+  assert.equal(env.observers[2].disconnected, false);
+  env.observers[2].fire();
+  assert.equal(calls, 1);
+  handle.disconnect();
+});
+
+test("reportHealth logs structural counts without private content on setup and firstRun", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      {
+        href: "/messages/t/secret-thread-id",
+        name: "Secret Person",
+        snippet: "Private message body",
+        unread: true,
+        muted: false,
+      },
+      {
+        href: "/messages/t/muted-secret",
+        name: "Secret Group",
+        snippet: "Muted secret text",
+        unread: false,
+        muted: true,
+      },
+    ],
+  });
+
+  const handle = env.goofy.init();
+  const logs = env.messages
+    .filter((m) => m.type === "log")
+    .map((m) => m.message);
+  const firstRunLog = logs.find((m) => m.includes("Health(firstRun):"));
+  const setupLog = logs.find((m) => m.includes("Health(setup):"));
+
+  assert.ok(firstRunLog, "expected Health(firstRun) log");
+  assert.ok(setupLog, "expected Health(setup) log");
+  assert.match(
+    setupLog,
+    /tablist=true inboxActive=true rows=2 hrefs=2 titles=2 snippets=2 unread=1 muted=1 bannerHidden=null newBtn=false search=false/,
+  );
+
+  for (const logLine of logs) {
+    assert.equal(logLine.includes("Secret Person"), false);
+    assert.equal(logLine.includes("Private message body"), false);
+    assert.equal(logLine.includes("secret-thread-id"), false);
+    assert.equal(logLine.includes("Secret Group"), false);
+    assert.equal(logLine.includes("Muted secret text"), false);
+  }
+
+  handle.disconnect();
+});
+
+test("rows without div.xi81zsa fall back to second span.xlyipyv for snippet extraction", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      {
+        href: "/messages/t/noxi",
+        name: "Eve",
+        snippet: "old fallback",
+        unread: false,
+        noXi81zsa: true,
+      },
+    ],
+  });
+
+  const handle = env.goofy.init();
+  const logs = env.messages
+    .filter((m) => m.type === "log")
+    .map((m) => m.message);
+  assert.match(logs.find((m) => m.includes("Health(setup):")), /rows=1 .*snippets=1/);
+
+  env.setThreads([
+    {
+      href: "/messages/t/noxi",
+      name: "Eve",
+      snippet: "new fallback",
+      unread: true,
+      noXi81zsa: true,
+    },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.deepEqual(notifications(env.messages), [
+    {
+      type: "notification",
+      title: "Eve",
+      body: "new fallback",
+      threadKey: "/messages/t/noxi",
+    },
+  ]);
+
+  handle.disconnect();
+});
+
+test("E2EE snippet hydration from empty to text does not fire spurious notification, but follow-up does", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      {
+        href: "/messages/t/e2ee",
+        name: "Frank",
+        snippet: "",
+        unread: true,
+      },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 0);
+
+  // Decrypt finishes and fills in the old unread snippet -> must NOT notify
+  env.setThreads([
+    {
+      href: "/messages/t/e2ee",
+      name: "Frank",
+      snippet: "Old decrypted msg",
+      unread: true,
+    },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 0);
+
+  // Real follow-up message arrives -> MUST notify
+  env.setThreads([
+    {
+      href: "/messages/t/e2ee",
+      name: "Frank",
+      snippet: "Brand new msg",
+      unread: true,
+    },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.deepEqual(notifications(env.messages), [
+    {
+      type: "notification",
+      title: "Frank",
+      body: "Brand new msg",
+      threadKey: "/messages/t/e2ee",
+    },
+  ]);
+});
+
+test("transient empty snippet flicker does not fire blank or duplicate notifications", () => {
+  const env = createFakeEnvironment({
+    threads: [
+      {
+        href: "/messages/t/flicker",
+        name: "Grace",
+        snippet: "Msg 1",
+        unread: true,
+      },
+    ],
+  });
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 0);
+
+  // Transient re-render blanks snippet
+  env.setThreads([
+    {
+      href: "/messages/t/flicker",
+      name: "Grace",
+      snippet: "",
+      unread: true,
+    },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 0);
+
+  // Same snippet returns -> must NOT notify
+  env.setThreads([
+    {
+      href: "/messages/t/flicker",
+      name: "Grace",
+      snippet: "Msg 1",
+      unread: true,
+    },
+  ]);
+  env.goofy.checkForNewMessages();
+  assert.equal(notifications(env.messages).length, 0);
+});
+
+function themes(messages) {
+  return messages.filter((m) => m.type === "theme");
+}
+
+test("isOpaqueCSSColor accepts opaque rgb/rgba/color-4 colors and rejects transparent or translucent values", () => {
+  const env = createFakeEnvironment();
+  assert.equal(env.goofy.isOpaqueCSSColor("rgb(28, 28, 29)"), true);
+  assert.equal(env.goofy.isOpaqueCSSColor("rgba(255, 255, 255, 1)"), true);
+  assert.equal(env.goofy.isOpaqueCSSColor("rgba(28, 28, 29, 0.995)"), true);
+  assert.equal(env.goofy.isOpaqueCSSColor("rgb(28 28 29 / 100%)"), true);
+  assert.equal(env.goofy.isOpaqueCSSColor("rgb(28 28 29)"), true);
+  assert.equal(env.goofy.isOpaqueCSSColor("transparent"), false);
+  assert.equal(env.goofy.isOpaqueCSSColor("rgba(0, 0, 0, 0)"), false);
+  assert.equal(env.goofy.isOpaqueCSSColor("rgba(28, 28, 29, 0.4)"), false);
+  assert.equal(env.goofy.isOpaqueCSSColor("rgb(28 28 29 / 50%)"), false);
+  assert.equal(env.goofy.isOpaqueCSSColor("#1c1c1d"), false);
+  assert.equal(env.goofy.isOpaqueCSSColor(""), false);
+  assert.equal(env.goofy.isOpaqueCSSColor(null), false);
+});
+
+test("syncTheme walks up past transparent/translucent children, deduplicates, and updates on class/media changes", () => {
+  const documentElement = { id: "html" };
+  const body = { id: "body", parentElement: documentElement };
+  const nav = { id: "nav", parentElement: body, querySelector: () => null };
+  const header = { id: "header", parentElement: nav };
+
+  const styles = new Map([
+    [header, { backgroundColor: "transparent" }],
+    [nav, { backgroundColor: "rgba(28, 28, 29, 0.4)" }],
+    [body, { backgroundColor: "rgb(28, 28, 29)" }],
+    [documentElement, { backgroundColor: "rgb(0, 0, 0)" }],
+  ]);
+
+  const env = createFakeEnvironment({
+    documentElement,
+    body,
+    surfaceElements: {
+      '[role="navigation"] header': header,
+      '[role="navigation"]': nav,
+      '[role="main"]': null,
+    },
+    computedStyles: styles,
+    enableMatchMedia: true,
+    prefersDark: true,
+  });
+
+  const handle = env.goofy.init();
+  assert.equal(env.observers.length, 2);
+  assert.equal(env.observers[1].targets.length, 2);
+  assert.equal(env.observers[1].targets[0].target, documentElement);
+  assert.equal(env.observers[1].targets[1].target, body);
+  assert.equal(env.getMediaListenerCount(), 1);
+  assert.deepEqual(themes(env.messages), [
+    { type: "theme", backgroundColor: "rgb(28, 28, 29)" },
+  ]);
+
+  // Repeated identical syncTheme is deduplicated
+  env.goofy.syncTheme();
+  assert.equal(themes(env.messages).length, 1);
+
+  // Theme switches via documentElement class/style mutation
+  styles.set(body, { backgroundColor: "rgb(255, 255, 255)" });
+  env.observers[1].fire();
+  assert.deepEqual(themes(env.messages), [
+    { type: "theme", backgroundColor: "rgb(28, 28, 29)" },
+    { type: "theme", backgroundColor: "rgb(255, 255, 255)" },
+  ]);
+
+  // Theme switches via matchMedia change event
+  styles.set(body, { backgroundColor: "rgb(36, 37, 38)" });
+  env.triggerMediaChange(true);
+  assert.deepEqual(themes(env.messages), [
+    { type: "theme", backgroundColor: "rgb(28, 28, 29)" },
+    { type: "theme", backgroundColor: "rgb(255, 255, 255)" },
+    { type: "theme", backgroundColor: "rgb(36, 37, 38)" },
+  ]);
+
+  // Disconnect cleans up both theme observer and matchMedia listener
+  handle.disconnect();
+  assert.equal(env.observers[0].disconnected, true);
+  assert.equal(env.observers[1].disconnected, true);
+  assert.equal(env.getMediaListenerCount(), 0);
+});
+
+function makeHeaderNode(tagName, { parentElement = null, children = {} } = {}) {
+  const attrs = new Map();
+  return {
+    tagName,
+    parentElement,
+    setAttribute(k, v) {
+      attrs.set(k, v);
+    },
+    removeAttribute(k) {
+      attrs.delete(k);
+    },
+    getAttribute(k) {
+      return attrs.get(k) ?? null;
+    },
+    querySelector(sel) {
+      return children[sel] ?? null;
+    },
+  };
+}
+
+test("markSidebarHeader prefers <header>, falls back cleanly without wrapping grid/search, and clears stale markers", () => {
+  const marked = new Set();
+  const track = (node) => {
+    const origSet = node.setAttribute;
+    const origRemove = node.removeAttribute;
+    node.setAttribute = (k, v) => {
+      origSet(k, v);
+      if (k === "data-goofy-header" && v === "true") marked.add(node);
+    };
+    node.removeAttribute = (k) => {
+      origRemove(k);
+      if (k === "data-goofy-header") marked.delete(node);
+    };
+    return node;
+  };
+
+  const inboxHeader = track(makeHeaderNode("HEADER"));
+  const subRowInner = track(makeHeaderNode("DIV"));
+  const subHeaderRow = track(makeHeaderNode("DIV"));
+  const navWithGrid = track(makeHeaderNode("DIV"));
+  const heading = makeHeaderNode("H1", { parentElement: subRowInner });
+  subRowInner.parentElement = subHeaderRow;
+  subHeaderRow.parentElement = navWithGrid;
+
+  let currentHeader = inboxHeader;
+  let currentHeading = null;
+  let hasGridInsideOuter = true;
+  const nav = {
+    querySelector(sel) {
+      if (sel === "header") return currentHeader;
+      if (sel === "h1") return currentHeading;
+      return null;
+    },
+  };
+  navWithGrid.parentElement = nav;
+  navWithGrid.querySelector = (sel) =>
+    hasGridInsideOuter && sel === '[role="grid"]' ? {} : null;
+
+  const env = createFakeEnvironment({
+    surfaceElements: { '[role="navigation"]': nav },
+    markedHeaders: () => Array.from(marked),
+  });
+
+  // Explicit <header> wins
+  env.goofy.markSidebarHeader();
+  assert.equal(inboxHeader.getAttribute("data-goofy-header"), "true");
+  assert.equal(subHeaderRow.getAttribute("data-goofy-header"), null);
+
+  // Switch to sub-page without <header>: highest h1 ancestor not wrapping [role="grid"]
+  currentHeader = null;
+  currentHeading = heading;
+  env.goofy.markSidebarHeader();
+  assert.equal(inboxHeader.getAttribute("data-goofy-header"), null);
+  assert.equal(subHeaderRow.getAttribute("data-goofy-header"), "true");
+  assert.equal(subRowInner.getAttribute("data-goofy-header"), null);
+  assert.equal(navWithGrid.getAttribute("data-goofy-header"), null);
+});
+
+test("init click listener refreshes markSidebarHeader on navigation clicks and cleans up on disconnect", () => {
+  const marked = new Set();
+  const track = (node) => {
+    const origSet = node.setAttribute;
+    const origRemove = node.removeAttribute;
+    node.setAttribute = (k, v) => {
+      origSet(k, v);
+      if (k === "data-goofy-header" && v === "true") marked.add(node);
+    };
+    node.removeAttribute = (k) => {
+      origRemove(k);
+      if (k === "data-goofy-header") marked.delete(node);
+    };
+    return node;
+  };
+
+  let currentHeader = null;
+  const nextHeader = track(makeHeaderNode("HEADER"));
+  const nav = {
+    querySelector(sel) {
+      if (sel === "header") return currentHeader;
+      return null;
+    },
+  };
+
+  const env = createFakeEnvironment({
+    surfaceElements: { '[role="navigation"]': nav },
+    markedHeaders: () => Array.from(marked),
+    enableEvents: true,
+  });
+
+  const handle = env.goofy.init();
+  assert.equal(env.getDocListenerCount(), 5);
+  assert.equal(nextHeader.getAttribute("data-goofy-header"), null);
+
+  // Clicking outside navigation does not schedule re-mark
+  currentHeader = nextHeader;
+  env.dispatchDocClick({ closest: () => null });
+  env.flushTimeouts();
+  assert.equal(nextHeader.getAttribute("data-goofy-header"), null);
+
+  // Clicking inside navigation schedules markSidebarHeader()
+  env.dispatchDocClick({ closest: (sel) => (sel === '[role="navigation"]' ? nav : null) });
+  env.flushTimeouts();
+  assert.equal(nextHeader.getAttribute("data-goofy-header"), "true");
+
+  // Pending click timer is cancelled and listener removed on disconnect
+  nextHeader.removeAttribute("data-goofy-header");
+  env.dispatchDocClick({ closest: (sel) => (sel === '[role="navigation"]' ? nav : null) });
+  handle.disconnect();
+  assert.equal(env.getDocListenerCount(), 0);
+  env.flushTimeouts();
+  assert.equal(nextHeader.getAttribute("data-goofy-header"), null);
+});
+
+test("markSidebarHeader skips navigation elements inside hidden [role=\"banner\"]", () => {
+  const marked = new Set();
+  const track = (node) => {
+    const origSet = node.setAttribute;
+    const origRemove = node.removeAttribute;
+    node.setAttribute = (k, v) => {
+      origSet(k, v);
+      if (k === "data-goofy-header" && v === "true") marked.add(node);
+    };
+    node.removeAttribute = (k) => {
+      origRemove(k);
+      if (k === "data-goofy-header") marked.delete(node);
+    };
+    return node;
+  };
+
+  const bannerHeader = track(makeHeaderNode("HEADER"));
+  bannerHeader.closest = (sel) => (sel === '[role="banner"]' ? {} : null);
+
+  const bannerNav = {
+    closest: (sel) => (sel === '[role="banner"]' ? {} : null),
+    querySelector: (sel) => (sel === "header" ? bannerHeader : null),
+  };
+
+  const sidebarHeader = track(makeHeaderNode("HEADER"));
+  const sidebarNav = {
+    closest: (sel) => (sel === '[role="banner"]' ? null : sel === '[role="navigation"]' ? sidebarNav : null),
+    querySelector: (sel) => (sel === "header" ? sidebarHeader : null),
+  };
+  const sidebarGrid = {
+    closest: (sel) => (sel === '[role="banner"]' ? null : sel === '[role="navigation"]' ? sidebarNav : null),
+  };
+
+  const env = createFakeEnvironment({
+    allElements: {
+      '[role="navigation"]': [bannerNav, sidebarNav],
+    },
+    surfaceElements: {
+      '[role="navigation"] header': bannerHeader,
+      '[role="navigation"] [role="grid"]': sidebarGrid,
+      '[role="navigation"] h1': null,
+      '[role="navigation"]': bannerNav,
+    },
+    markedHeaders: () => Array.from(marked),
+  });
+
+  env.goofy.markSidebarHeader();
+  assert.equal(bannerHeader.getAttribute("data-goofy-header"), null);
+  assert.equal(sidebarHeader.getAttribute("data-goofy-header"), "true");
+});
+
+function makeDragElement({
+  matchesInteractive = false,
+  childNodes = [],
+  parentElement = null,
+  scrollHeight = 100,
+  clientHeight = 100,
+  scrollWidth = 100,
+  clientWidth = 100,
+  rect = { left: 0, top: 0, right: 200, bottom: 100 },
+} = {}) {
+  return {
+    nodeType: 1,
+    childNodes,
+    parentElement,
+    scrollHeight,
+    clientHeight,
+    scrollWidth,
+    clientWidth,
+    closest(sel) {
+      if (matchesInteractive && sel.includes("button")) return this;
+      return null;
+    },
+    getBoundingClientRect() {
+      return rect;
+    },
+  };
+}
+
+test("isDraggableDeadSpace allows dead space and user-select:none text while rejecting interactive, selectable, modified, and scrollbar targets", () => {
+  const emptyDiv = makeDragElement();
+  const nonSelectableTitle = makeDragElement({
+    childNodes: [{ nodeType: 3, textContent: "Chats" }],
+  });
+  const selectableText = makeDragElement({
+    childNodes: [{ nodeType: 3, textContent: "Hello world" }],
+  });
+  const buttonEl = makeDragElement({ matchesInteractive: true });
+  const pointerDiv = makeDragElement();
+  const textCursorDiv = makeDragElement();
+  const grabDiv = makeDragElement();
+  const scrollableDiv = makeDragElement({
+    scrollHeight: 400,
+    clientHeight: 100,
+    scrollWidth: 200,
+    clientWidth: 200,
+    rect: { left: 0, top: 0, right: 200, bottom: 100 },
+  });
+  const childOfScrollable = makeDragElement({ parentElement: scrollableDiv });
+
+  const styles = new Map([
+    [emptyDiv, { cursor: "default", userSelect: "auto" }],
+    [nonSelectableTitle, { cursor: "default", userSelect: "none" }],
+    [selectableText, { cursor: "default", userSelect: "text" }],
+    [buttonEl, { cursor: "default", userSelect: "none" }],
+    [pointerDiv, { cursor: "pointer", userSelect: "none" }],
+    [textCursorDiv, { cursor: "text", userSelect: "none" }],
+    [grabDiv, { cursor: "grab", userSelect: "none" }],
+    [scrollableDiv, { cursor: "default", userSelect: "none", overflowY: "auto" }],
+    [childOfScrollable, { cursor: "default", userSelect: "none" }],
+  ]);
+
+  const env = createFakeEnvironment({ computedStyles: styles });
+  const baseEvent = (overrides = {}) => ({
+    button: 0,
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    defaultPrevented: false,
+    target: emptyDiv,
+    clientX: 50,
+    clientY: 20,
+    ...overrides,
+  });
+
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ target: emptyDiv })), true);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ target: nonSelectableTitle })), true);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ target: selectableText })), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ target: buttonEl })), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ target: pointerDiv })), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ target: textCursorDiv })), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ target: grabDiv })), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ button: 2 })), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ metaKey: true })), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ shiftKey: true })), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(baseEvent({ defaultPrevented: true })), false);
+  // Near vertical scrollbar track of scrollable ancestor (right edge = 200, within 14px)
+  assert.equal(
+    env.goofy.isDraggableDeadSpace(baseEvent({ target: childOfScrollable, clientX: 192, clientY: 50 })),
+    false,
+  );
+  // Well clear of scrollbar track
+  assert.equal(
+    env.goofy.isDraggableDeadSpace(baseEvent({ target: childOfScrollable, clientX: 100, clientY: 50 })),
+    true,
+  );
+});
+
+test("setupWindowDrag triggers drag after 4px threshold, clears selection, handles dblclick zoom, and cleans up", () => {
+  const deadSpace = makeDragElement();
+  const buttonEl = makeDragElement({ matchesInteractive: true });
+  const styles = new Map([
+    [deadSpace, { cursor: "default", userSelect: "none" }],
+    [buttonEl, { cursor: "pointer", userSelect: "none" }],
+  ]);
+
+  const env = createFakeEnvironment({
+    computedStyles: styles,
+    enableEvents: true,
+    enableWindowEvents: true,
+  });
+
+  const handle = env.goofy.setupWindowDrag();
+  assert.equal(env.getDocListenerCount(), 4);
+  assert.equal(env.getWindowListenerCount(), 1);
+
+  const drags = () => env.messages.filter((m) => m.type === "startWindowDrag");
+  const zooms = () => env.messages.filter((m) => m.type === "toggleWindowZoom");
+
+  // Small move (< 4px) does not trigger drag
+  env.dispatchDocEvent("mousedown", { button: 0, target: deadSpace, clientX: 100, clientY: 20 });
+  env.dispatchDocEvent("mousemove", { buttons: 1, clientX: 102, clientY: 22 });
+  assert.equal(drags().length, 0);
+
+  // Move >= 4px triggers drag once and clears selection
+  env.dispatchDocEvent("mousemove", { buttons: 1, clientX: 106, clientY: 20 });
+  env.dispatchDocEvent("mousemove", { buttons: 1, clientX: 120, clientY: 20 });
+  assert.equal(drags().length, 1);
+  assert.equal(env.getSelectionClearedCount(), 1);
+
+  // mouseup cancels pending drag
+  env.dispatchDocEvent("mousedown", { button: 0, target: deadSpace, clientX: 100, clientY: 20 });
+  env.dispatchDocEvent("mouseup", {});
+  env.dispatchDocEvent("mousemove", { buttons: 1, clientX: 140, clientY: 20 });
+  assert.equal(drags().length, 1);
+
+  // dblclick in top 56px dead space toggles zoom; lower or on button does not
+  env.dispatchDocEvent("dblclick", { button: 0, target: deadSpace, clientX: 100, clientY: 24 });
+  assert.equal(zooms().length, 1);
+  env.dispatchDocEvent("dblclick", { button: 0, target: deadSpace, clientX: 100, clientY: 120 });
+  env.dispatchDocEvent("dblclick", { button: 0, target: buttonEl, clientX: 100, clientY: 24 });
+  assert.equal(zooms().length, 1);
+
+  // disconnect removes all listeners
+  handle.disconnect();
+  assert.equal(env.getDocListenerCount(), 0);
+  assert.equal(env.getWindowListenerCount(), 0);
+});
+
+test("markSidebarHeader stops before [role=\"tablist\"] and refreshes on popstate", () => {
+  const marked = new Set();
+  const track = (node) => {
+    const origSet = node.setAttribute;
+    const origRemove = node.removeAttribute;
+    node.setAttribute = (k, v) => {
+      origSet(k, v);
+      if (k === "data-goofy-header" && v === "true") marked.add(node);
+    };
+    node.removeAttribute = (k) => {
+      origRemove(k);
+      if (k === "data-goofy-header") marked.delete(node);
+    };
+    return node;
+  };
+
+  const navWithTablist = track(makeHeaderNode("DIV"));
+  navWithTablist.querySelector = (sel) => (sel === '[role="tablist"]' ? {} : null);
+  const headerRow = track(makeHeaderNode("DIV", { parentElement: navWithTablist }));
+  const heading = makeHeaderNode("H1", { parentElement: headerRow });
+
+  let currentHeading = null;
+  const nav = {
+    querySelector(sel) {
+      if (sel === "header") return null;
+      if (sel === "h1") return currentHeading;
+      return null;
+    },
+  };
+  navWithTablist.parentElement = nav;
+
+  const env = createFakeEnvironment({
+    surfaceElements: { '[role="navigation"]': nav },
+    markedHeaders: () => Array.from(marked),
+    enableEvents: true,
+    enableWindowEvents: true,
+  });
+
+  const handle = env.goofy.init();
+  assert.equal(headerRow.getAttribute("data-goofy-header"), null);
+
+  currentHeading = heading;
+  env.dispatchWindowEvent("popstate");
+  assert.equal(headerRow.getAttribute("data-goofy-header"), "true");
+  assert.equal(navWithTablist.getAttribute("data-goofy-header"), null);
+
+  handle.disconnect();
+  assert.equal(env.getDocListenerCount(), 0);
+  assert.equal(env.getWindowListenerCount(), 0);
+});
+
+test("markSidebarHeader ignores hidden Comet-cached headers and marks visible Chats div after Marketplace back", () => {
+  const marked = new Set();
+  const track = (node) => {
+    const origSet = node.setAttribute;
+    const origRemove = node.removeAttribute;
+    node.setAttribute = (k, v) => {
+      origSet(k, v);
+      if (k === "data-goofy-header" && v === "true") marked.add(node);
+    };
+    node.removeAttribute = (k) => {
+      origRemove(k);
+      if (k === "data-goofy-header") marked.delete(node);
+    };
+    return node;
+  };
+
+  let mpVisible = false;
+  let inboxVisible = true;
+  const hiddenRect = { left: 0, top: 0, width: 0, height: 0 };
+  const navRect = { left: 0, top: 0, width: 360, height: 700 };
+  const headerRect = { left: 0, top: 0, width: 360, height: 49 };
+  const h1Rect = { left: 16, top: 14, width: 120, height: 28 };
+
+  const mpHeader = track(makeHeaderNode("HEADER"));
+  mpHeader.getBoundingClientRect = () => (mpVisible ? headerRect : hiddenRect);
+  const mpNav = {
+    getBoundingClientRect: () => (mpVisible ? navRect : hiddenRect),
+    querySelectorAll: (sel) => (sel === "header" ? [mpHeader] : []),
+  };
+
+  const chatsHeader = track(makeHeaderNode("DIV"));
+  chatsHeader.getBoundingClientRect = () => (inboxVisible ? headerRect : hiddenRect);
+  const chatsH1 = {
+    parentElement: chatsHeader,
+    getBoundingClientRect: () => (inboxVisible ? h1Rect : hiddenRect),
+  };
+  const inboxNav = {
+    getBoundingClientRect: () => (inboxVisible ? navRect : hiddenRect),
+    querySelectorAll: (sel) => {
+      if (sel === "header") return [];
+      if (sel === 'h1, h2, [role="heading"]') return [chatsH1];
+      return [];
+    },
+  };
+  chatsHeader.parentElement = inboxNav;
+
+  const env = createFakeEnvironment({
+    allElements: { '[role="navigation"]': [mpNav, inboxNav] },
+    markedHeaders: () => Array.from(marked),
+  });
+
+  // Marketplace cached hidden ahead of Inbox -> Inbox Chats div is marked
+  env.goofy.markSidebarHeader();
+  assert.equal(mpHeader.getAttribute("data-goofy-header"), null);
+  assert.equal(chatsHeader.getAttribute("data-goofy-header"), "true");
+
+  // Navigate to Marketplace -> Marketplace header is marked, Chats unmarked
+  mpVisible = true;
+  inboxVisible = false;
+  env.goofy.markSidebarHeader();
+  assert.equal(mpHeader.getAttribute("data-goofy-header"), "true");
+  assert.equal(chatsHeader.getAttribute("data-goofy-header"), null);
+
+  // Back to Inbox (Marketplace stays hidden in DOM) -> Chats header re-marked
+  mpVisible = false;
+  inboxVisible = true;
+  env.goofy.markSidebarHeader();
+  assert.equal(mpHeader.getAttribute("data-goofy-header"), null);
+  assert.equal(chatsHeader.getAttribute("data-goofy-header"), "true");
+});
+
+test("observeSidebarHeader self-heals on location change and when marked header becomes hidden", () => {
+  const marked = new Set();
+  const track = (node) => {
+    const origSet = node.setAttribute;
+    const origRemove = node.removeAttribute;
+    node.setAttribute = (k, v) => {
+      origSet(k, v);
+      if (k === "data-goofy-header" && v === "true") marked.add(node);
+    };
+    node.removeAttribute = (k) => {
+      origRemove(k);
+      if (k === "data-goofy-header") marked.delete(node);
+    };
+    return node;
+  };
+
+  let visibleA = true;
+  const headerA = track(makeHeaderNode("HEADER"));
+  headerA.getBoundingClientRect = () =>
+    visibleA ? { left: 0, top: 0, width: 360, height: 49 } : { left: 0, top: 0, width: 0, height: 0 };
+  const headerB = track(makeHeaderNode("HEADER"));
+  headerB.getBoundingClientRect = () =>
+    !visibleA ? { left: 0, top: 0, width: 360, height: 49 } : { left: 0, top: 0, width: 0, height: 0 };
+  const nav = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 360, height: 700 }),
+    querySelectorAll: (sel) => (sel === "header" ? [headerA, headerB] : []),
+  };
+
+  const env = createFakeEnvironment({
+    allElements: { '[role="navigation"]': [nav] },
+    markedHeaders: () => Array.from(marked),
+  });
+  const handle = env.goofy.observeSidebarHeader();
+  assert.equal(headerA.getAttribute("data-goofy-header"), "true");
+  assert.equal(headerB.getAttribute("data-goofy-header"), null);
+
+  // Swap visibility without click/popstate; 500ms interval self-heals
+  visibleA = false;
+  env.runIntervals();
+  assert.equal(headerA.getAttribute("data-goofy-header"), null);
+  assert.equal(headerB.getAttribute("data-goofy-header"), "true");
+
+  handle.disconnect();
+  assert.equal(env.intervals.every((i) => i.cleared), true);
+});
+
+test("observe uses stepped retry backoff by default and re-attaches when grid becomes hidden", () => {
+  const hiddenGrid = { id: "grid-hidden" };
+  const visibleGrid = { id: "grid-visible" };
+  const styles = new Map([
+    [hiddenGrid, { display: "none" }],
+    [visibleGrid, { display: "block" }],
+  ]);
+
+  let currentGrids = [];
+  const env = createFakeEnvironment({
+    allElements: {
+      get '[role="navigation"] [role="grid"]'() {
+        return currentGrids;
+      },
+    },
+    computedStyles: styles,
+  });
+
+  const handle = env.goofy.observe('[role="navigation"] [role="grid"]', () => {});
+  assert.equal(env.timeouts.at(-1).ms, 250);
+  env.flushTimeouts();
+  assert.equal(env.timeouts.at(-1).ms, 500);
+  env.flushTimeouts();
+  assert.equal(env.timeouts.at(-1).ms, 1000);
+  env.flushTimeouts();
+  assert.equal(env.timeouts.at(-1).ms, 3000);
+
+  // Mount visible grid -> attaches
+  currentGrids = [hiddenGrid, visibleGrid];
+  env.flushTimeouts();
+  assert.equal(env.observers.length, 1);
+
+  // Hide the attached grid (still in DOM) -> removal interval detaches and re-attaches
+  styles.set(visibleGrid, { display: "none" });
+  currentGrids = [visibleGrid];
+  env.runIntervals();
+  assert.equal(env.observers[0].disconnected, true);
+
+  handle.disconnect();
+});
+
+test("isDraggableDeadSpace rejects svg, focusable tabindex, and multi-line [dir=\"auto\"] containers", () => {
+  const makeTarget = ({ matchSelector = null, textContainer = null } = {}) => ({
+    nodeType: 1,
+    childNodes: [],
+    parentElement: null,
+    closest(sel) {
+      if (matchSelector && sel.includes(matchSelector)) return this;
+      if (sel === '[dir="auto"]') return textContainer;
+      return null;
+    },
+  });
+
+  const svgEl = makeTarget({ matchSelector: "svg" });
+  const focusableEl = makeTarget({ matchSelector: '[tabindex]:not([tabindex="-1"])' });
+  const multiLineWrapper = makeTarget({
+    textContainer: { textContent: "Line 1\nLine 2" },
+  });
+  const nonSelectableHeader = makeTarget({
+    textContainer: { textContent: "Chats" },
+  });
+
+  const styles = new Map([
+    [svgEl, { cursor: "default", userSelect: "none" }],
+    [focusableEl, { cursor: "default", userSelect: "none" }],
+    [multiLineWrapper, { cursor: "default", userSelect: "auto" }],
+    [nonSelectableHeader, { cursor: "default", userSelect: "none" }],
+  ]);
+
+  const env = createFakeEnvironment({
+    computedStyles: (el) => {
+      if (styles.has(el)) return styles.get(el);
+      if (el?.textContent === "Line 1\nLine 2") return { userSelect: "text" };
+      if (el?.textContent === "Chats") return { userSelect: "none" };
+      return { cursor: "default", userSelect: "auto" };
+    },
+  });
+
+  const ev = (target) => ({
+    button: 0,
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    defaultPrevented: false,
+    target,
+    clientX: 50,
+    clientY: 20,
+  });
+
+  assert.equal(env.goofy.isDraggableDeadSpace(ev(svgEl)), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(ev(focusableEl)), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(ev(multiLineWrapper)), false);
+  assert.equal(env.goofy.isDraggableDeadSpace(ev(nonSelectableHeader)), true);
+});
+
+test("checkForNewMessages and updateBadgeCount scope to provided visible grid and skip duplicate dot scan", () => {
+  const rowAnchor = {
+    getAttribute: (k) => (k === "href" ? "/messages/t/visible" : null),
+    querySelector: (sel) => {
+      if (sel === "span.xlyipyv") return { textContent: "Alice" };
+      if (sel === "div.xi81zsa span") return { childNodes: [{ nodeType: 3, textContent: "hi" }] };
+      if (sel === '[role="button"] .x1spa7qu') return {};
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+
+  let gridDotQueries = 0;
+  const visibleGrid = {
+    querySelectorAll(sel) {
+      if (sel === '[role="row"] a') return [rowAnchor];
+      if (sel === '[role="row"] [role="button"] .x1spa7qu') {
+        gridDotQueries += 1;
+        return [{}];
+      }
+      return [];
+    },
+  };
+
+  // Document contains 99 fake hidden unread threads; scoped call must ignore them
+  const env = createFakeEnvironment({
+    threads: Array.from({ length: 5 }, (_, i) => ({
+      href: `/messages/t/hidden${i}`,
+      name: `Hidden${i}`,
+      snippet: "hidden",
+      unread: true,
+    })),
+  });
+
+  const unreadCount = env.goofy.checkForNewMessages(visibleGrid);
+  assert.equal(unreadCount, 1);
+  env.goofy.updateBadgeCount(visibleGrid, unreadCount);
+  assert.equal(gridDotQueries, 0);
+  assert.deepEqual(badges(env.messages), [{ type: "badge", count: 1 }]);
+});

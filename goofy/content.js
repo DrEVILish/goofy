@@ -6,7 +6,80 @@ window.__GOOFY = {
 
   IGNORED_SNIPPET_PREFIXES: ["You sent an attachment.", "You: "],
 
+  INTERACTIVE_DRAG_EXCLUDE_SELECTOR: [
+    "a",
+    "button",
+    "input",
+    "textarea",
+    "select",
+    "option",
+    "label",
+    "summary",
+    "details",
+    "img",
+    "video",
+    "audio",
+    "canvas",
+    "iframe",
+    "object",
+    "embed",
+    "svg",
+    '[contenteditable="true"]',
+    '[contenteditable=""]',
+    '[draggable="true"]',
+    '[tabindex]:not([tabindex="-1"])',
+    '[role="button"]',
+    '[role="link"]',
+    '[role="tab"]',
+    '[role="textbox"]',
+    '[role="searchbox"]',
+    '[role="combobox"]',
+    '[role="listbox"]',
+    '[role="option"]',
+    '[role="menu"]',
+    '[role="menuitem"]',
+    '[role="menuitemcheckbox"]',
+    '[role="menuitemradio"]',
+    '[role="checkbox"]',
+    '[role="radio"]',
+    '[role="switch"]',
+    '[role="slider"]',
+    '[role="treeitem"]',
+    '[role="img"]',
+  ].join(", "),
+
+  NON_DRAG_CURSORS: new Set([
+    "pointer",
+    "text",
+    "vertical-text",
+    "grab",
+    "grabbing",
+    "move",
+    "all-scroll",
+    "col-resize",
+    "row-resize",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "n-resize",
+    "s-resize",
+    "e-resize",
+    "w-resize",
+    "ne-resize",
+    "nw-resize",
+    "se-resize",
+    "sw-resize",
+    "zoom-in",
+    "zoom-out",
+    "crosshair",
+    "cell",
+  ]),
+
   threadSnapshots: null,
+  lastBadgeCount: null,
+  lastThemeColor: null,
+  hasReportedThreadsHealth: false,
 
   postToNative: function (message) {
     if (
@@ -53,88 +126,779 @@ window.__GOOFY = {
       subtree = true,
       childList = true,
       characterData = false,
-      retryInterval = 3000,
+      retryInterval = undefined,
+      debounceMs = 0,
+      removalCheckInterval = 2000,
       onSetup = null,
       onRemove = null,
     } = options;
 
+    const retryBackoff = [250, 500, 1000, 3000];
+    let retryAttempt = 0;
     let contentObserver = null;
-    let removalObserver = null;
+    let removalTimer = null;
+    let retryTimer = null;
+    let debounceTimer = null;
+    let stopped = false;
+
+    const clearTimers = () => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (removalTimer !== null) {
+        clearInterval(removalTimer);
+        removalTimer = null;
+      }
+    };
+
+    const triggerCallback = (element) => {
+      if (stopped) return;
+      if (debounceMs > 0) {
+        if (debounceTimer !== null) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          if (!stopped) callback(element);
+        }, debounceMs);
+      } else {
+        callback(element);
+      }
+    };
 
     const setup = () => {
-      const element = document.querySelector(selector);
+      if (stopped) return;
+      const element = this.findVisibleElement(selector);
       if (!element) {
-        this.log(`observe(${selector}): not found, retrying`);
-        setTimeout(setup, retryInterval);
+        const delay =
+          typeof retryInterval === "number"
+            ? retryInterval
+            : retryBackoff[Math.min(retryAttempt, retryBackoff.length - 1)];
+        retryAttempt += 1;
+        this.log(`observe(${selector}): not found, retrying in ${delay}ms`);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          setup();
+        }, delay);
         return;
       }
 
+      retryAttempt = 0;
       this.log(`observe(${selector}): attached`);
       if (onSetup) onSetup(element);
 
       contentObserver?.disconnect();
-      contentObserver = new MutationObserver(() => callback(element));
+      contentObserver = new MutationObserver(() => triggerCallback(element));
       contentObserver.observe(element, { subtree, childList, characterData });
 
-      removalObserver?.disconnect();
-      removalObserver = new MutationObserver(() => {
-        if (!document.contains(element)) {
-          this.log(`observe(${selector}): removed, re-attaching`);
+      if (removalTimer !== null) clearInterval(removalTimer);
+      removalTimer = setInterval(() => {
+        if (!document.contains(element) || !this.isElementVisible(element)) {
+          this.log(`observe(${selector}): removed or hidden, re-attaching`);
+          clearTimers();
           contentObserver?.disconnect();
-          removalObserver?.disconnect();
+          contentObserver = null;
           if (onRemove) onRemove();
           setup();
         }
-      });
-      removalObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-      });
+      }, removalCheckInterval);
     };
 
     setup();
+
+    return {
+      disconnect: () => {
+        stopped = true;
+        clearTimers();
+        contentObserver?.disconnect();
+        contentObserver = null;
+      },
+    };
+  },
+
+  queryAll: function (root, selector) {
+    if (!root) return [];
+    if (typeof root.querySelectorAll === "function") {
+      return Array.from(root.querySelectorAll(selector));
+    }
+    if (typeof root.querySelector === "function") {
+      const el = root.querySelector(selector);
+      return el ? [el] : [];
+    }
+    return [];
+  },
+
+  isElementVisible: function (element) {
+    if (!element) return false;
+    if (element.closest?.('[role="banner"]')) return false;
+    if (element.closest?.("[hidden]")) return false;
+    if (typeof element.getBoundingClientRect === "function") {
+      const rect = element.getBoundingClientRect();
+      if (!(rect.width > 0 && rect.height > 0)) return false;
+      if (typeof getComputedStyle === "function") {
+        const style = getComputedStyle(element);
+        if (style?.display === "none" || style?.visibility === "hidden") {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (typeof getComputedStyle === "function") {
+      let current = element;
+      while (current) {
+        const style = getComputedStyle(current);
+        if (style?.display === "none" || style?.visibility === "hidden") {
+          return false;
+        }
+        current = current.parentElement || null;
+      }
+    }
+    return true;
+  },
+
+  findVisibleElement: function (selector) {
+    const matches = this.queryAll(document, selector);
+    for (const el of matches) {
+      if (this.isElementVisible(el)) return el;
+    }
+    return null;
+  },
+
+  hasVisibleDescendant: function (root, selector) {
+    return this.queryAll(root, selector).some((el) =>
+      this.isElementVisible(el),
+    );
+  },
+
+  getVisibleSidebarNavs: function () {
+    return this.queryAll(document, '[role="navigation"]').filter((nav) => {
+      if (!this.isElementVisible(nav)) return false;
+      if (typeof nav.getBoundingClientRect === "function") {
+        const rect = nav.getBoundingClientRect();
+        return rect.left < 80 && rect.top < 100 && rect.height > 80;
+      }
+      return true;
+    });
+  },
+
+  isInboxActive: function () {
+    const firstTab = this.findVisibleElement('[role="tablist"] [role="tab"]');
+    return firstTab?.getAttribute("aria-selected") === "true";
+  },
+
+  getSnippetElement: function (anchor) {
+    return (
+      anchor.querySelector("div.xi81zsa span") ||
+      anchor.querySelectorAll("span.xlyipyv")[1] ||
+      null
+    );
+  },
+
+  isOpaqueCSSColor: function (color) {
+    if (typeof color !== "string") return false;
+    const match = color
+      .trim()
+      .toLowerCase()
+      .match(
+        /^rgba?\(\s*([\d.]+[\s,]+[\d.]+[\s,]+[\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/,
+      );
+    if (!match) return false;
+    if (!match[2]) return true;
+    const alpha = match[2].endsWith("%")
+      ? Number(match[2].slice(0, -1)) / 100
+      : Number(match[2]);
+    return Number.isFinite(alpha) && alpha >= 0.99 && alpha <= 1.0;
+  },
+
+  getOpaqueBackgroundForElement: function (element) {
+    if (!element || typeof getComputedStyle !== "function") return null;
+    let current = element;
+    while (current) {
+      const color = getComputedStyle(current)?.backgroundColor;
+      if (this.isOpaqueCSSColor(color)) return color.trim();
+      current = current.parentElement || null;
+    }
+    return null;
+  },
+
+  getSurfaceBackgroundColor: function () {
+    const candidates = [
+      document.querySelector('[role="navigation"] header'),
+      document.querySelector('[role="navigation"] [role="grid"]'),
+      document.querySelector('[role="navigation"]'),
+      document.querySelector('[role="main"]'),
+      document.body,
+      document.documentElement,
+    ];
+    for (const element of candidates) {
+      const color = this.getOpaqueBackgroundForElement(element);
+      if (color) return color;
+    }
+    return null;
+  },
+
+  syncTheme: function () {
+    const backgroundColor = this.getSurfaceBackgroundColor();
+    if (!backgroundColor || backgroundColor === this.lastThemeColor) return;
+    this.lastThemeColor = backgroundColor;
+    this.postToNative({ type: "theme", backgroundColor });
+  },
+
+  observeTheme: function () {
+    this.syncTheme();
+
+    const observer = new MutationObserver(() => this.syncTheme());
+    const targets = [document.documentElement, document.body].filter(Boolean);
+    for (const target of targets) {
+      observer.observe(target, {
+        attributes: true,
+        attributeFilter: ["class", "style"],
+      });
+    }
+
+    let mediaQuery = null;
+    const onMediaChange = () => this.syncTheme();
+    if (typeof window.matchMedia === "function") {
+      mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+      if (mediaQuery && typeof mediaQuery.addEventListener === "function") {
+        mediaQuery.addEventListener("change", onMediaChange);
+      }
+    }
+
+    return {
+      disconnect: () => {
+        observer.disconnect();
+        if (
+          mediaQuery &&
+          typeof mediaQuery.removeEventListener === "function"
+        ) {
+          mediaQuery.removeEventListener("change", onMediaChange);
+        }
+      },
+    };
+  },
+
+  markSidebarHeader: function () {
+    const navs = this.getVisibleSidebarNavs();
+    const targets = new Set();
+
+    for (const nav of navs) {
+      let target = null;
+
+      const headers = this.queryAll(nav, "header").filter((el) => {
+        if (!this.isElementVisible(el)) return false;
+        if (typeof el.getBoundingClientRect === "function") {
+          return el.getBoundingClientRect().top < 60;
+        }
+        return true;
+      });
+      if (headers.length > 0) {
+        target = headers[0];
+      }
+
+      if (!target) {
+        const headings =
+          typeof nav.querySelectorAll === "function"
+            ? this.queryAll(nav, 'h1, h2, [role="heading"]')
+            : this.queryAll(nav, "h1");
+        const visibleHeadings = headings.filter((el) => {
+          if (!this.isElementVisible(el)) return false;
+          if (typeof el.getBoundingClientRect === "function") {
+            return el.getBoundingClientRect().top < 60;
+          }
+          return true;
+        });
+        const heading = visibleHeadings[0] || null;
+        if (heading) {
+          let candidate = heading.parentElement || null;
+          let best = null;
+          while (candidate && candidate !== nav) {
+            if (
+              this.hasVisibleDescendant(candidate, '[role="grid"]') ||
+              this.hasVisibleDescendant(candidate, 'input[type="search"]') ||
+              this.hasVisibleDescendant(candidate, '[role="tablist"]')
+            ) {
+              break;
+            }
+            if (typeof candidate.getBoundingClientRect === "function") {
+              const rect = candidate.getBoundingClientRect();
+              if (rect.height > 90) break;
+            }
+            best = candidate;
+            candidate = candidate.parentElement || null;
+          }
+          target = best || heading;
+        }
+      }
+
+      if (!target && typeof nav.querySelectorAll === "function") {
+        const divs = this.queryAll(nav, "div").filter((el) => {
+          if (!this.isElementVisible(el)) return false;
+          if (typeof el.getBoundingClientRect !== "function") return false;
+          const rect = el.getBoundingClientRect();
+          if (
+            !(
+              rect.top < 30 &&
+              rect.height >= 28 &&
+              rect.height <= 90 &&
+              rect.left < 40
+            )
+          ) {
+            return false;
+          }
+          return !this.hasVisibleDescendant(el, '[role="grid"]');
+        });
+        target = divs[0] || null;
+      }
+
+      if (target) targets.add(target);
+    }
+
+    const existing = this.queryAll(document, '[data-goofy-header="true"]');
+    for (const el of existing) {
+      if (!targets.has(el)) {
+        el.removeAttribute?.("data-goofy-header");
+      }
+    }
+    for (const target of targets) {
+      target.setAttribute?.("data-goofy-header", "true");
+    }
+    return Array.from(targets);
+  },
+
+  observeSidebarHeader: function () {
+    let lastHref = window.location?.href || "";
+    let lastMarked = this.markSidebarHeader();
+    const pendingTimers = new Set();
+
+    const refresh = () => {
+      lastHref = window.location?.href || "";
+      lastMarked = this.markSidebarHeader();
+    };
+
+    const scheduleRefreshBurst = () => {
+      for (const delay of [50, 250, 600]) {
+        const id = setTimeout(() => {
+          pendingTimers.delete(id);
+          refresh();
+        }, delay);
+        pendingTimers.add(id);
+      }
+    };
+
+    let clickHandler = null;
+    if (typeof document.addEventListener === "function") {
+      clickHandler = (event) => {
+        if (event?.target?.closest?.('[role="navigation"]')) {
+          scheduleRefreshBurst();
+        }
+      };
+      document.addEventListener("click", clickHandler, true);
+    }
+
+    const onHistoryChange = () => {
+      refresh();
+      scheduleRefreshBurst();
+    };
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("popstate", onHistoryChange, false);
+      window.addEventListener("hashchange", onHistoryChange, false);
+    }
+
+    const hasUncoveredSidebarHeading = () => {
+      for (const nav of this.getVisibleSidebarNavs()) {
+        const headings =
+          typeof nav.querySelectorAll === "function"
+            ? Array.from(nav.querySelectorAll('h1, h2, [role="heading"]'))
+            : [];
+        for (const heading of headings) {
+          if (
+            !this.isElementVisible(heading) ||
+            typeof heading.getBoundingClientRect !== "function"
+          ) {
+            continue;
+          }
+          const rect = heading.getBoundingClientRect();
+          if (rect.left < 36 && rect.top < 52) return true;
+        }
+      }
+      return false;
+    };
+
+    const healthTimer = setInterval(() => {
+      const currentHref = window.location?.href || "";
+      const markedStale = lastMarked.some(
+        (el) => !document.contains(el) || !this.isElementVisible(el),
+      );
+      const missingMarker =
+        lastMarked.length === 0 && this.getVisibleSidebarNavs().length > 0;
+      if (
+        currentHref !== lastHref ||
+        markedStale ||
+        missingMarker ||
+        hasUncoveredSidebarHeading()
+      ) {
+        refresh();
+      }
+    }, 500);
+
+    return {
+      disconnect: () => {
+        clearInterval(healthTimer);
+        for (const id of pendingTimers) {
+          clearTimeout(id);
+        }
+        pendingTimers.clear();
+        if (
+          clickHandler &&
+          typeof document.removeEventListener === "function"
+        ) {
+          document.removeEventListener("click", clickHandler, true);
+        }
+        if (typeof window.removeEventListener === "function") {
+          window.removeEventListener("popstate", onHistoryChange, false);
+          window.removeEventListener("hashchange", onHistoryChange, false);
+        }
+      },
+    };
+  },
+
+  hasDirectVisibleText: function (element) {
+    if (!element || !element.childNodes) return false;
+    for (const node of element.childNodes) {
+      if (
+        node.nodeType === Node.TEXT_NODE &&
+        typeof node.textContent === "string" &&
+        node.textContent.trim().length > 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  },
+
+  isNearScrollbar: function (element, clientX, clientY) {
+    if (
+      !element ||
+      typeof clientX !== "number" ||
+      typeof clientY !== "number"
+    ) {
+      return false;
+    }
+    let current = element;
+    let depth = 0;
+    while (current && depth < 8) {
+      const canScrollY =
+        typeof current.scrollHeight === "number" &&
+        typeof current.clientHeight === "number" &&
+        current.scrollHeight > current.clientHeight;
+      const canScrollX =
+        typeof current.scrollWidth === "number" &&
+        typeof current.clientWidth === "number" &&
+        current.scrollWidth > current.clientWidth;
+
+      if (
+        (canScrollY || canScrollX) &&
+        typeof current.getBoundingClientRect === "function"
+      ) {
+        const rect = current.getBoundingClientRect();
+        const style =
+          typeof getComputedStyle === "function"
+            ? getComputedStyle(current)
+            : null;
+        const overflowY = style?.overflowY || "";
+        const overflowX = style?.overflowX || "";
+
+        if (canScrollY) {
+          if (clientX >= rect.left + current.clientWidth) return true;
+          if (
+            (overflowY === "auto" || overflowY === "scroll") &&
+            clientX >= rect.right - 14
+          ) {
+            return true;
+          }
+        }
+        if (canScrollX) {
+          if (clientY >= rect.top + current.clientHeight) return true;
+          if (
+            (overflowX === "auto" || overflowX === "scroll") &&
+            clientY >= rect.bottom - 14
+          ) {
+            return true;
+          }
+        }
+      }
+
+      current = current.parentElement || null;
+      depth += 1;
+    }
+    return false;
+  },
+
+  isDraggableDeadSpace: function (event) {
+    if (!event) return false;
+    if (event.button !== 0) return false;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) {
+      return false;
+    }
+    if (event.defaultPrevented) return false;
+
+    const rawTarget = event.target;
+    const element =
+      rawTarget?.nodeType === Node.TEXT_NODE
+        ? rawTarget.parentElement
+        : rawTarget;
+    if (!element || typeof element.closest !== "function") return false;
+    if (element.closest(this.INTERACTIVE_DRAG_EXCLUDE_SELECTOR)) return false;
+
+    const hasText = this.hasDirectVisibleText(element);
+    const textContainer = element.closest('[dir="auto"]');
+    const hasContainerText =
+      Boolean(textContainer) &&
+      typeof textContainer.textContent === "string" &&
+      textContainer.textContent.trim().length > 0;
+    if (typeof getComputedStyle === "function") {
+      const style = getComputedStyle(element);
+      const cursor = (style?.cursor || "").toLowerCase();
+      if (this.NON_DRAG_CURSORS.has(cursor)) return false;
+      const userSelect = (
+        style?.userSelect ||
+        style?.webkitUserSelect ||
+        ""
+      ).toLowerCase();
+      if (hasText && userSelect !== "none") return false;
+      if (hasContainerText) {
+        const containerStyle = getComputedStyle(textContainer);
+        const containerSelect = (
+          containerStyle?.userSelect ||
+          containerStyle?.webkitUserSelect ||
+          ""
+        ).toLowerCase();
+        if (containerSelect !== "none") return false;
+      }
+    } else if (hasText || hasContainerText) {
+      return false;
+    }
+
+    if (this.isNearScrollbar(element, event.clientX, event.clientY)) {
+      return false;
+    }
+
+    return true;
+  },
+
+  setupWindowDrag: function () {
+    if (typeof document.addEventListener !== "function") {
+      return { disconnect: () => {} };
+    }
+
+    let pendingDrag = null;
+
+    const onMouseDown = (event) => {
+      pendingDrag = null;
+      if (this.isDraggableDeadSpace(event)) {
+        pendingDrag = {
+          startX: event.clientX ?? 0,
+          startY: event.clientY ?? 0,
+        };
+      }
+    };
+
+    const onMouseMove = (event) => {
+      if (!pendingDrag) return;
+      if (typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+        pendingDrag = null;
+        return;
+      }
+      const dx = (event.clientX ?? 0) - pendingDrag.startX;
+      const dy = (event.clientY ?? 0) - pendingDrag.startY;
+      if (dx * dx + dy * dy >= 16) {
+        pendingDrag = null;
+        window.getSelection?.()?.removeAllRanges?.();
+        this.postToNative({ type: "startWindowDrag" });
+      }
+    };
+
+    const onMouseUp = () => {
+      pendingDrag = null;
+    };
+
+    const onBlur = () => {
+      pendingDrag = null;
+    };
+
+    const onDblClick = (event) => {
+      if (
+        typeof event.clientY === "number" &&
+        event.clientY <= 56 &&
+        this.isDraggableDeadSpace(event)
+      ) {
+        this.postToNative({ type: "toggleWindowZoom" });
+      }
+    };
+
+    document.addEventListener("mousedown", onMouseDown, false);
+    document.addEventListener("mousemove", onMouseMove, false);
+    document.addEventListener("mouseup", onMouseUp, false);
+    document.addEventListener("dblclick", onDblClick, false);
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("blur", onBlur, false);
+    }
+
+    return {
+      disconnect: () => {
+        pendingDrag = null;
+        if (typeof document.removeEventListener === "function") {
+          document.removeEventListener("mousedown", onMouseDown, false);
+          document.removeEventListener("mousemove", onMouseMove, false);
+          document.removeEventListener("mouseup", onMouseUp, false);
+          document.removeEventListener("dblclick", onDblClick, false);
+        }
+        if (typeof window.removeEventListener === "function") {
+          window.removeEventListener("blur", onBlur, false);
+        }
+      },
+    };
+  },
+
+  reportHealth: function (stage) {
+    const firstTab = document.querySelector('[role="tablist"] [role="tab"]');
+    const rows = Array.from(
+      document.querySelectorAll('[role="navigation"] [role="row"] a'),
+    );
+    const withHref = rows.filter((a) => Boolean(a.getAttribute("href"))).length;
+    const withTitle = rows.filter((a) =>
+      Boolean(a.querySelector("span.xlyipyv")?.textContent),
+    ).length;
+    const withSnippet = rows.filter((a) =>
+      Boolean(this.getSnippetElement(a)),
+    ).length;
+    const unread = document.querySelectorAll(
+      '[role="navigation"] [role="row"] [role="button"] .x1spa7qu',
+    ).length;
+    const muted = rows.filter((a) =>
+      Boolean(a.querySelector("svg.x14rh7hd")),
+    ).length;
+    const banner = document.querySelector('[role="banner"]');
+    const bannerHidden =
+      banner && typeof getComputedStyle === "function"
+        ? getComputedStyle(banner).display === "none"
+        : null;
+    const hasNewButton = Boolean(
+      document.querySelector('a[href="/messages/new/"]'),
+    );
+    const hasSearchInput = Boolean(
+      document.querySelector('[role="navigation"] input[type="search"]'),
+    );
+    let geometrySuffix = "";
+    const headerEl =
+      this.findVisibleElement('[data-goofy-header="true"]') ||
+      this.findVisibleElement('[role="navigation"] header');
+    const h1El =
+      this.findVisibleElement('[role="navigation"] h1') ||
+      this.findVisibleElement('[role="navigation"] h2') ||
+      this.findVisibleElement('[role="navigation"] [role="heading"]');
+    if (
+      (headerEl && typeof headerEl.getBoundingClientRect === "function") ||
+      (h1El && typeof h1El.getBoundingClientRect === "function")
+    ) {
+      const formatRect = (el) => {
+        if (!el || typeof el.getBoundingClientRect !== "function") return "none";
+        const r = el.getBoundingClientRect();
+        const padL =
+          typeof getComputedStyle === "function"
+            ? getComputedStyle(el).paddingLeft || ""
+            : "";
+        return `${el.tagName || "EL"}@${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)},${Math.round(r.height)}${padL ? `(padL=${padL})` : ""}`;
+      };
+      geometrySuffix = ` header=${formatRect(headerEl)} h1=${formatRect(h1El)}`;
+    }
+    this.log(
+      `Health(${stage}): tablist=${Boolean(firstTab)} inboxActive=${this.isInboxActive()} rows=${rows.length} hrefs=${withHref} titles=${withTitle} snippets=${withSnippet} unread=${unread} muted=${muted} bannerHidden=${bannerHidden} newBtn=${hasNewButton} search=${hasSearchInput} theme=${this.lastThemeColor || "none"}${geometrySuffix}`,
+    );
   },
 
   // --- Badge count ---
 
-  updateBadgeCount: function () {
-    const firstTab = document.querySelector('[role="tablist"] [role="tab"]');
-    if (firstTab?.getAttribute("aria-selected") !== "true") return;
-
-    const unreadDots = document.querySelectorAll(
-      '[role="navigation"] [role="row"] [role="button"] .x1spa7qu',
+  getThreadAnchors: function (gridElement = null) {
+    const scope =
+      gridElement ||
+      this.findVisibleElement('[role="navigation"] [role="grid"]');
+    if (scope && typeof scope.querySelectorAll === "function") {
+      return Array.from(scope.querySelectorAll('[role="row"] a'));
+    }
+    return Array.from(
+      document.querySelectorAll('[role="navigation"] [role="row"] a'),
     );
-    this.postToNative({ type: "badge", count: unreadDots.length });
-    this.log(`Badge count: ${unreadDots.length}`);
+  },
+
+  updateBadgeCount: function (gridElement = null, knownUnreadCount = null) {
+    if (!this.isInboxActive()) return;
+
+    let count;
+    if (typeof knownUnreadCount === "number") {
+      count = knownUnreadCount;
+    } else {
+      const scope =
+        gridElement ||
+        this.findVisibleElement('[role="navigation"] [role="grid"]');
+      if (scope && typeof scope.querySelectorAll === "function") {
+        count = scope.querySelectorAll(
+          '[role="row"] [role="button"] .x1spa7qu',
+        ).length;
+      } else {
+        count = document.querySelectorAll(
+          '[role="navigation"] [role="row"] [role="button"] .x1spa7qu',
+        ).length;
+      }
+    }
+    if (count === this.lastBadgeCount) return;
+    this.lastBadgeCount = count;
+    this.postToNative({ type: "badge", count });
+    this.log(`Badge count: ${count}`);
   },
 
   // --- New message detection ---
 
-  checkForNewMessages: function () {
-    const threads = Array.from(
-      document.querySelectorAll('[role="navigation"] [role="row"] a'),
-    )
+  checkForNewMessages: function (gridElement = null) {
+    if (!this.isInboxActive()) return null;
+
+    const threads = this.getThreadAnchors(gridElement)
       .map((a, index) => ({
         threadKey: a.getAttribute("href"),
-        threadName: a.querySelector("span.xlyipyv")?.textContent,
-        snippet: this.getTextWithImageAlts(
-          a.querySelector("div.xi81zsa span"),
-        ),
+        threadName: a.querySelector("span.xlyipyv")?.textContent || "",
+        snippet: this.getTextWithImageAlts(this.getSnippetElement(a)),
         isUnread: !!a.querySelector('[role="button"] .x1spa7qu'),
         isMuted: !!a.querySelector('svg.x14rh7hd'),
         position: index,
       }))
       .filter((t) => Boolean(t.threadKey));
 
+    let unreadCount = 0;
+    for (const thread of threads) {
+      if (thread.isUnread) unreadCount += 1;
+    }
+
     let firstRun = false;
     if (threads.length > 0 && this.threadSnapshots == null) {
       this.threadSnapshots = new Map();
       firstRun = true;
+      if (!this.hasReportedThreadsHealth) {
+        this.hasReportedThreadsHealth = true;
+        this.reportHealth("firstRun");
+      }
     }
 
     threads.forEach((thread) => {
       const prev = this.threadSnapshots.get(thread.threadKey);
-      this.threadSnapshots.set(thread.threadKey, thread);
+      const snapshot =
+        prev && thread.snippet === "" && prev.snippet !== ""
+          ? { ...thread, snippet: prev.snippet }
+          : thread;
+      this.threadSnapshots.set(thread.threadKey, snapshot);
 
       if (!thread.isUnread) return;
       if (thread.isMuted) return;
@@ -144,7 +908,11 @@ window.__GOOFY = {
       if (prev) {
         if (!prev.isUnread) {
           shouldNotify = true;
-        } else if (thread.snippet !== prev.snippet) {
+        } else if (
+          prev.snippet !== "" &&
+          thread.snippet !== "" &&
+          thread.snippet !== prev.snippet
+        ) {
           shouldNotify = true;
         }
       } else {
@@ -167,16 +935,35 @@ window.__GOOFY = {
         });
       }
     });
+
+    return unreadCount;
   },
 
   // --- Actions called from Swift ---
 
   navigateToThread: function (threadKey) {
-    const link = document.querySelector(`a[href="${threadKey}"]`);
+    if (typeof threadKey !== "string" || threadKey.length === 0) return;
+
+    let parsed;
+    try {
+      parsed = new URL(threadKey, window.location.origin);
+    } catch {
+      return;
+    }
+    if (
+      parsed.origin !== window.location.origin ||
+      !parsed.pathname.startsWith("/messages/")
+    ) {
+      return;
+    }
+
+    const link = Array.from(document.querySelectorAll("a[href]")).find(
+      (a) => a.getAttribute("href") === threadKey,
+    );
     if (link) {
       link.click();
     } else {
-      window.location.href = threadKey;
+      window.location.href = parsed.href;
     }
   },
 
@@ -204,14 +991,43 @@ window.__GOOFY = {
   init: function () {
     this.log("Initializing Goofy");
 
-    this.observe('[role="navigation"] [role="grid"]', () => {
-      this.checkForNewMessages();
-      this.updateBadgeCount();
+    const headerHandle = this.observeSidebarHeader();
+
+    const gridHandle = this.observe('[role="navigation"] [role="grid"]', (element) => {
+      this.markSidebarHeader();
+      const unreadCount = this.checkForNewMessages(element);
+      this.updateBadgeCount(element, unreadCount);
     }, {
-      onSetup: () => this.updateBadgeCount(),
-      onRemove: () => { this.threadSnapshots = null; },
+      characterData: true,
+      debounceMs: 200,
+      onSetup: (element) => {
+        this.markSidebarHeader();
+        const unreadCount = this.checkForNewMessages(element);
+        this.updateBadgeCount(element, unreadCount);
+        this.syncTheme();
+        this.reportHealth("setup");
+      },
+      onRemove: () => {
+        this.threadSnapshots = null;
+        this.lastBadgeCount = null;
+        this.hasReportedThreadsHealth = false;
+      },
     });
+
+    const themeHandle = this.observeTheme();
+    const dragHandle = this.setupWindowDrag();
+
+    return {
+      disconnect: () => {
+        gridHandle.disconnect();
+        themeHandle.disconnect();
+        headerHandle.disconnect();
+        dragHandle.disconnect();
+      },
+    };
   },
 };
 
-window.__GOOFY.init();
+if (!window.__GOOFY_DISABLE_AUTO_INIT) {
+  window.__GOOFY.init();
+}

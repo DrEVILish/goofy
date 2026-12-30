@@ -9,18 +9,19 @@
 //
 
 import Cocoa
+import os
 import WebKit
 
-class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
+class SafariLoginController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
 
     private var loginWindow: NSWindow?
     private var loginWebView: WKWebView?
-    private var onComplete: (() -> Void)?
+    private var onComplete: ((Bool) -> Void)?
 
     /// Opens a dedicated login window pointing to Facebook login.
-    /// After successful authentication (detected by navigating to /messages),
-    /// the window closes and `completion` is called so the main WebView can reload.
-    func startLogin(completion: @escaping () -> Void) {
+    /// Calls `completion(true)` after successful authentication, or
+    /// `completion(false)` if the user closes the window before logging in.
+    func startLogin(completion: @escaping (Bool) -> Void) {
         onComplete = completion
 
         let configuration = WKWebViewConfiguration()
@@ -31,12 +32,7 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.translatesAutoresizingMaskIntoConstraints = false
-
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersion
-        let osVersionString =
-            "\(osVersion.majorVersion)_\(osVersion.minorVersion)_\(osVersion.patchVersion)"
-        webView.customUserAgent =
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X \(osVersionString)) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        webView.customUserAgent = WebViewHelpers.safariUserAgent
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 500, height: 700),
@@ -45,6 +41,7 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
             defer: false
         )
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.title = "Login to Facebook"
         window.contentView = webView
         window.center()
@@ -59,80 +56,72 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
+    func windowWillClose(_ notification: Notification) {
+        finishLogin(succeeded: false)
+    }
+
     // MARK: - WKNavigationDelegate
 
-    /// Allow ALL facebook.com and messenger.com URLs during login (no filtering)
+    /// Allow Facebook and Messenger HTTPS URLs during login
     func webView(
         _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        guard let url = navigationAction.request.url, let host = url.host else {
+        guard let url = navigationAction.request.url else {
             decisionHandler(.allow)
             return
         }
 
-        // Allow all Facebook/Messenger URLs during login
-        if host.contains("facebook.com") || host.contains("messenger.com") ||
-           host.contains("fbcdn.net") || host.contains("fbsbx.com") ||
-           host.contains("accountkit.com") {
+        switch GoofyPolicy.loginNavigationDecision(
+            url: url,
+            isLinkActivated: navigationAction.navigationType == .linkActivated
+        ) {
+        case .allow:
             decisionHandler(.allow)
-            return
-        }
-
-        // Open non-Facebook URLs externally
-        if navigationAction.navigationType == .linkActivated {
-            NSWorkspace.shared.open(url)
+        case .openExternally:
+            WebViewHelpers.openExternalURL(url)
             decisionHandler(.cancel)
-            return
+        case .cancel:
+            decisionHandler(.cancel)
         }
-
-        decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url else { return }
-        let path = url.path.lowercased()
-        let host = url.host ?? ""
 
-        print("[SafariLogin] Page loaded: \(url.absoluteString)")
+        WebViewHelpers.logger.info("[SafariLogin] Page loaded: \(url.absoluteString)")
 
         // Skip auth pages - login is still in progress
-        let authPaths = ["/login", "/checkpoint", "/two_step_verification", "/recover",
-                         "/cookie/consent", "/dialog", "/v2/dialog", "/auth"]
-        if host.contains("facebook.com") && authPaths.contains(where: { path.hasPrefix($0) }) {
+        if GoofyPolicy.isLoginAuthPage(url) {
             return
         }
 
         // After login, Facebook redirects to / or /messages or messenger.com
         // Check cookies to confirm the user is actually authenticated
-        if host.contains("facebook.com") || host.contains("messenger.com") {
-            checkAuthCookies { [weak self] isAuthenticated in
+        if GoofyPolicy.isLoginCompletionHost(url) {
+            WebViewHelpers.hasFacebookAuthCookie { [weak self] isAuthenticated in
                 guard isAuthenticated else { return }
-                print("[SafariLogin] Login successful (authenticated cookie found), closing login window")
-                self?.completeLogin()
+                WebViewHelpers.logger.info(
+                    "[SafariLogin] Login successful (authenticated cookie found), closing login window"
+                )
+                self?.finishLogin(succeeded: true)
             }
         }
     }
 
-    private func checkAuthCookies(completion: @escaping (Bool) -> Void) {
-        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-            // Facebook sets c_user cookie when authenticated
-            let hasAuthCookie = cookies.contains { cookie in
-                cookie.domain.contains("facebook.com") && cookie.name == "c_user"
-            }
-            DispatchQueue.main.async {
-                completion(hasAuthCookie)
-            }
-        }
-    }
-
-    private func completeLogin() {
+    private func finishLogin(succeeded: Bool) {
         guard let completion = onComplete else { return }
         onComplete = nil
-        loginWindow?.close()
+        let window = loginWindow
+        window?.delegate = nil
+        loginWebView?.navigationDelegate = nil
+        loginWebView?.uiDelegate = nil
         loginWindow = nil
         loginWebView = nil
-        completion()
+        if succeeded {
+            window?.close()
+        }
+        completion(succeeded)
     }
 
     // MARK: - WKUIDelegate
@@ -142,9 +131,12 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
         _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        // For auth popups, load in the same webview
         if let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+            if GoofyPolicy.isLoginPopupAllowed(url) {
+                webView.load(URLRequest(url: url))
+            } else {
+                WebViewHelpers.openExternalURL(url)
+            }
         }
         return nil
     }
@@ -153,21 +145,14 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
         _ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void
     ) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-        completionHandler()
+        WebViewHelpers.presentJavaScriptAlert(message: message, completionHandler: completionHandler)
     }
 
     func webView(
         _ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void
     ) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        WebViewHelpers.presentJavaScriptConfirm(
+            message: message, completionHandler: completionHandler)
     }
 }

@@ -8,20 +8,22 @@
 import AppUpdater
 import Cocoa
 import Combine
-import UserNotifications
+import os
 internal import Version
 
 @main
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     static let appUpdater = AppUpdater(
-        owner: "danielbuechele", repo: "goofy", releasePrefix: "Goofy")
+        owner: "DrEVILish", repo: "goofy", releasePrefix: "Goofy")
 
     private var cancellables = Set<AnyCancellable>()
+    private weak var mainWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Set window delegate to intercept close events
         if let window = NSApplication.shared.windows.first {
+            mainWindow = window
             window.delegate = self
             window.setFrameAutosaveName("MainWindow")
         }
@@ -31,7 +33,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Self.appUpdater.$state
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
-                print("[AutoUpdater] State changed: \(state)")
+                WebViewHelpers.logger.info(
+                    "[AutoUpdater] State changed: \(String(describing: state), privacy: .public)")
                 if case .downloaded(let release, _, let bundle) = state {
                     self?.showUpdateAlert(version: release.tagName.description, bundle: bundle)
                 }
@@ -39,14 +42,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .store(in: &cancellables)
 
         Self.appUpdater.check()
-
-        // Request notification permissions early
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) {
-            granted, error in
-            if let error = error {
-                print("Notification authorization error: \(error)")
-            }
-        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -60,24 +55,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
-    func windowWillEnterFullScreen(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow else { return }
-        window.toolbar = nil
-    }
-
-    func windowDidExitFullScreen(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow else { return }
-        let toolbar = NSToolbar(identifier: "MainToolbar")
-        window.toolbar = toolbar
-        window.toolbarStyle = .unified
-    }
-
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool)
         -> Bool
     {
-        // Reopen window when dock icon clicked. `flag` is unreliable after a
-        // windowShouldClose -> orderOut cycle, so always restore each window.
-        for window in sender.windows {
+        // If login is active, focus only the login window so the hidden main
+        // window stays out of sight until login finishes.
+        let loginWindows = sender.windows.filter { $0.delegate is SafariLoginController }
+        let windowsToRestore: [NSWindow]
+        if !loginWindows.isEmpty {
+            windowsToRestore = loginWindows
+        } else if let mainWindow {
+            windowsToRestore = [mainWindow]
+        } else {
+            // Reopen window when dock icon clicked. `flag` is unreliable after a
+            // windowShouldClose -> orderOut cycle, so always restore each window.
+            windowsToRestore = sender.windows
+        }
+        for window in windowsToRestore {
             if window.isMiniaturized {
                 window.deminiaturize(self)
             }
@@ -102,36 +96,33 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @IBAction func openGitHub(_ sender: Any?) {
-        if let url = URL(string: "https://github.com/danielbuechele/goofy") {
+        if let url = URL(string: "https://github.com/DrEVILish/goofy") {
             NSWorkspace.shared.open(url)
         }
     }
 
     @IBAction func checkForUpdates(_ sender: Any?) {
+        let showUpToDateAlert: () -> Void = {
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = "No Update Available"
+                alert.informativeText = "You're running the latest version of Goofy."
+                alert.alertStyle = .informational
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            }
+        }
+
         Self.appUpdater.check(
             success: {
                 // Success is called when check completes - if no update window appears,
                 // it means we're on the latest version
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "No Update Available"
-                    alert.informativeText = "You're running the latest version of Goofy."
-                    alert.alertStyle = .informational
-                    alert.addButton(withTitle: "OK")
-                    alert.runModal()
-                }
+                showUpToDateAlert()
             },
             fail: { error in
                 // AUError.cancelled means the app is already up-to-date (not an actual error)
                 if case AUError.cancelled = error {
-                    DispatchQueue.main.async {
-                        let alert = NSAlert()
-                        alert.messageText = "No Update Available"
-                        alert.informativeText = "You're running the latest version of Goofy."
-                        alert.alertStyle = .informational
-                        alert.addButton(withTitle: "OK")
-                        alert.runModal()
-                    }
+                    showUpToDateAlert()
                     return
                 }
                 DispatchQueue.main.async {

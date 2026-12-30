@@ -1,0 +1,1243 @@
+import AVFoundation
+import Cocoa
+import WebKit
+
+@main
+enum WebKitIntegrationTests {
+    static var passed = 0
+    static var failed = 0
+
+    static func expectEqual<T: Equatable>(
+        _ actual: T,
+        _ expected: T,
+        _ label: String,
+        line: Int = #line
+    ) {
+        if actual == expected {
+            passed += 1
+        } else {
+            failed += 1
+            print("FAIL [line \(line)] \(label): expected \(expected), got \(actual)")
+        }
+    }
+
+    static func expectTrue(
+        _ condition: Bool,
+        _ label: String,
+        line: Int = #line
+    ) {
+        expectEqual(condition, true, label, line: line)
+    }
+
+    static func pumpUntil(timeout: TimeInterval = 10.0, condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return condition()
+    }
+
+    static func evalJS(
+        _ webView: WKWebView,
+        _ script: String,
+        in world: WKContentWorld = .page
+    ) -> (Any?, Error?) {
+        var done = false
+        var value: Any?
+        var err: Error?
+        if world == .page {
+            webView.evaluateJavaScript(script) { v, e in
+                value = v
+                err = e
+                done = true
+            }
+        } else {
+            webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { result in
+                switch result {
+                case .success(let v):
+                    value = v
+                case .failure(let e):
+                    err = e
+                }
+                done = true
+            }
+        }
+        let finished = pumpUntil(timeout: 5.0) { done }
+        if !finished {
+            return (nil, NSError(domain: "WebKitIntegrationTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "JS evaluation timed out"]))
+        }
+        return (value, err)
+    }
+
+    final class DummyHandler: NSObject, WKScriptMessageHandler {
+        func userContentController(
+            _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
+        ) {}
+    }
+
+    final class CaptureHandler: NSObject, WKScriptMessageHandler {
+        var messages: [[String: Any]] = []
+
+        func userContentController(
+            _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
+        ) {
+            if let body = message.body as? [String: Any] {
+                messages.append(body)
+            }
+        }
+
+        var badgeCounts: [Int] {
+            messages.compactMap { msg in
+                guard msg["type"] as? String == "badge", let count = msg["count"] as? Int else {
+                    return nil
+                }
+                return count
+            }
+        }
+
+        var notifications: [[String: Any]] {
+            messages.filter { $0["type"] as? String == "notification" }
+        }
+    }
+
+    final class NavWaiter: NSObject, WKNavigationDelegate {
+        var finished = false
+        var failedError: Error?
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            finished = true
+        }
+
+        func webView(
+            _ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error
+        ) {
+            failedError = error
+            finished = true
+        }
+
+        func webView(
+            _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            failedError = error
+            finished = true
+        }
+    }
+
+    static func testSafariUserAgent() {
+        let ua = WebViewHelpers.safariUserAgent
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let versionToken = "\(os.majorVersion)_\(os.minorVersion)_\(os.patchVersion)"
+        expectTrue(ua.contains("Macintosh; Intel Mac OS X"), "UA has macOS token")
+        expectTrue(ua.contains(versionToken), "UA includes live OS version \(versionToken)")
+        expectTrue(ua.contains("AppleWebKit/605.1.15"), "UA includes WebKit token")
+        expectTrue(ua.contains("Safari/605.1.15"), "UA includes Safari token")
+    }
+
+    static func testWeakScriptMessageHandler() {
+        let ucc = WKUserContentController()
+        weak var weakDummy: DummyHandler?
+        autoreleasepool {
+            let dummy = DummyHandler()
+            weakDummy = dummy
+            ucc.add(WeakScriptMessageHandler(dummy), contentWorld: .defaultClient, name: "test")
+        }
+        expectTrue(weakDummy == nil, "WeakScriptMessageHandler breaks retain cycle")
+        ucc.removeScriptMessageHandler(forName: "test", contentWorld: .defaultClient)
+    }
+
+    static func testWeakScriptMessageHandlerForwardingAndPostDealloc() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let ucc = WKUserContentController()
+        config.userContentController = ucc
+
+        var capture: CaptureHandler? = CaptureHandler()
+        weak var weakCapture: CaptureHandler?
+        autoreleasepool {
+            if let handler = capture {
+                weakCapture = handler
+                ucc.add(WeakScriptMessageHandler(handler), contentWorld: .defaultClient, name: "fwd")
+            }
+        }
+
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: config)
+        let navWaiter = NavWaiter()
+        webView.navigationDelegate = navWaiter
+        webView.loadHTMLString("<!doctype html><html><body></body></html>", baseURL: URL(string: "https://www.facebook.com/messages/")!)
+        expectTrue(pumpUntil(timeout: 10.0) { navWaiter.finished }, "forwarding page loaded")
+
+        let (_, firstErr) = evalJS(
+            webView,
+            "window.webkit.messageHandlers.fwd.postMessage({hello: 'world'});",
+            in: .defaultClient
+        )
+        expectTrue(firstErr == nil, "posted message while target alive")
+        expectTrue(pumpUntil(timeout: 2.0) { capture?.messages.count == 1 }, "forwarded message delivered")
+        expectEqual(capture?.messages.first?["hello"] as? String, "world", "forwarded message payload matches")
+
+        autoreleasepool {
+            capture = nil
+        }
+        expectTrue(weakCapture == nil, "forwarding target deallocated")
+
+        let (_, secondErr) = evalJS(
+            webView,
+            "window.webkit.messageHandlers.fwd.postMessage({after: 'dealloc'});",
+            in: .defaultClient
+        )
+        expectTrue(secondErr == nil, "post after target dealloc did not error or crash")
+        _ = pumpUntil(timeout: 0.2) { false }
+        ucc.removeScriptMessageHandler(forName: "fwd", contentWorld: .defaultClient)
+    }
+
+    static func testVerticalTrafficLightsAndTopDragStrip() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        window.toolbar = nil
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 640))
+        window.contentView = container
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let webView = GoofyWebView(frame: .zero, configuration: config)
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(webView)
+
+        let trafficLights = VerticalTrafficLightsView(frame: .zero)
+        trafficLights.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(trafficLights)
+
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: container.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            trafficLights.topAnchor.constraint(equalTo: container.topAnchor),
+            trafficLights.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            trafficLights.widthAnchor.constraint(equalToConstant: VerticalTrafficLightsView.viewWidth),
+            trafficLights.heightAnchor.constraint(equalToConstant: VerticalTrafficLightsView.viewHeight),
+        ])
+
+        VerticalTrafficLightsView.hideStandardTrafficLights(in: window)
+        container.layoutSubtreeIfNeeded()
+        window.layoutIfNeeded()
+
+        for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            expectTrue(
+                window.standardWindowButton(buttonType)?.isHidden == true,
+                "standard window button \(buttonType.rawValue) is hidden"
+            )
+        }
+
+        let closeFrame = trafficLights.closeButton.frame
+        let minFrame = trafficLights.minimizeButton.frame
+        let zoomFrame = trafficLights.zoomButton.frame
+        expectEqual(closeFrame.minX, 12, "close button x == 12")
+        expectEqual(minFrame.minX, 12, "minimize button x == 12")
+        expectEqual(zoomFrame.minX, 12, "zoom button x == 12")
+        expectEqual(VerticalTrafficLightsView.viewHeight, 52, "traffic light viewHeight == 52")
+        expectEqual(closeFrame.minY, 7, "close button y == 7")
+        expectEqual(minFrame.minY, 22, "minimize button y == 22")
+        expectEqual(zoomFrame.minY, 37, "zoom button y == 37")
+        expectTrue(
+            closeFrame.minY < minFrame.minY && minFrame.minY < zoomFrame.minY,
+            "traffic lights stacked vertically (ys=\(closeFrame.minY),\(minFrame.minY),\(zoomFrame.minY))"
+        )
+        expectTrue(
+            closeFrame.minY >= 0 && zoomFrame.maxY <= VerticalTrafficLightsView.viewHeight,
+            "traffic lights fit inside 52pt height"
+        )
+
+        expectTrue(
+            webView.hitTest(NSPoint(x: 120, y: webView.frame.maxY - 4)) == nil,
+            "top 10pt drag strip passes through for window dragging"
+        )
+        expectTrue(
+            webView.hitTest(NSPoint(x: 60, y: webView.frame.maxY - 28)) != nil,
+            "left sidebar header clicks at y-28 reach web content"
+        )
+        expectTrue(
+            webView.hitTest(NSPoint(x: 310, y: webView.frame.maxY - 28)) != nil,
+            "right sidebar header clicks at y-28 reach web content"
+        )
+
+        if let themeFrame = container.superview {
+            for (name, button) in [
+                ("close", trafficLights.closeButton!),
+                ("minimize", trafficLights.minimizeButton!),
+                ("zoom", trafficLights.zoomButton!),
+            ] {
+                let centerInLights = NSPoint(x: button.frame.midX, y: button.frame.midY)
+                let pointInTheme = themeFrame.convert(centerInLights, from: trafficLights)
+                let hit = themeFrame.hitTest(pointInTheme)
+                expectTrue(
+                    hit === button,
+                    "NSThemeFrame hitTest hits vertical \(name) button (got \(String(describing: hit)))"
+                )
+            }
+        } else {
+            expectTrue(false, "window contentView has superview NSThemeFrame")
+        }
+
+        window.close()
+    }
+
+    static func testVerticalTrafficLightsActionsAndDragGuard() {
+        final class CloseSpyDelegate: NSObject, NSWindowDelegate {
+            var closeRequested = false
+            func windowShouldClose(_ sender: NSWindow) -> Bool {
+                closeRequested = true
+                return false
+            }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 400),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let spyDelegate = CloseSpyDelegate()
+        window.delegate = spyDelegate
+
+        let trafficLights = VerticalTrafficLightsView(
+            frame: NSRect(x: 0, y: 0, width: VerticalTrafficLightsView.viewWidth, height: VerticalTrafficLightsView.viewHeight)
+        )
+        window.contentView?.addSubview(trafficLights)
+
+        expectEqual(trafficLights.closeButton.accessibilityLabel(), "Close", "close button accessibility label")
+        expectEqual(trafficLights.minimizeButton.accessibilityLabel(), "Minimize", "minimize button accessibility label")
+        expectEqual(trafficLights.zoomButton.accessibilityLabel(), "Full Screen", "zoom button accessibility label")
+
+        trafficLights.isDarkSurface = true
+        expectTrue(trafficLights.closeButton.isDarkSurface, "isDarkSurface propagates to buttons")
+        trafficLights.isDarkSurface = false
+        expectTrue(!trafficLights.closeButton.isDarkSurface, "isDarkSurface false propagates to buttons")
+
+        trafficLights.closeButton.performClick(nil)
+        expectTrue(spyDelegate.closeRequested, "vertical close button invokes windowShouldClose")
+
+        expectTrue(ViewController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: []), "single unmodified click accepted for drag")
+        expectTrue(!ViewController.shouldAcceptMouseDownForDrag(clickCount: 2, modifierFlags: []), "double click rejected for drag")
+        expectTrue(!ViewController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.command]), "command-click rejected for drag")
+        expectTrue(!ViewController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.control]), "control-click rejected for drag")
+        expectTrue(!ViewController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.option]), "option-click rejected for drag")
+
+        window.delegate = nil
+        window.close()
+    }
+
+    static func testReloadControllerLifecycle() {
+        var loginActive = false
+        var appActive = true
+        var inActiveCall = false
+        var loadedURL = true
+        var reloadedReasons: [String] = []
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem)] = []
+
+        let controller = ReloadController(
+            isLoginActive: { loginActive },
+            isAppActive: { appActive },
+            isInActiveCall: { inActiveCall },
+            hasLoadedURL: { loadedURL },
+            onReload: { reason in reloadedReasons.append(reason) },
+            scheduleAfter: { delay, work in
+                let item = DispatchWorkItem(block: work)
+                scheduled.append((delay, item))
+                return item
+            }
+        )
+
+        // Cancelled and policy errors do not schedule retries
+        controller.didFailNavigation(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+        controller.didFailNavigation(NSError(domain: "WebKitErrorDomain", code: 102))
+        expectEqual(scheduled.count, 0, "cancelled and policy errors do not schedule retry")
+        expectTrue(!controller.lastLoadFailed, "ignored errors do not mark lastLoadFailed")
+
+        // Retryable errors back off [3, 6, 12] and cap at 3 attempts
+        let offlineError = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+        controller.didFailNavigation(offlineError)
+        controller.didFailNavigation(offlineError)
+        controller.didFailNavigation(offlineError)
+        controller.didFailNavigation(offlineError)
+        expectEqual(scheduled.map(\.delay), [3, 6, 12], "navigation retry backoff is [3, 6, 12]")
+        expectTrue(controller.lastLoadFailed, "retryable error marks lastLoadFailed")
+
+        // didFinishNavigation resets retry state and cancels queued retry
+        controller.didFinishNavigation()
+        expectEqual(controller.retryAttempts, 0, "didFinishNavigation resets retryAttempts")
+        expectTrue(!controller.lastLoadFailed, "didFinishNavigation clears lastLoadFailed")
+        expectTrue(scheduled.last?.item.isCancelled == true, "didFinishNavigation cancels pending retry")
+
+        // Active app defers timer reload, resignActive flushes only when not on a call
+        appActive = true
+        inActiveCall = false
+        controller.handleTimerFired()
+        expectTrue(controller.reloadPending, "active app defers timer reload")
+        expectEqual(reloadedReasons.count, 0, "deferred timer does not reload immediately")
+
+        inActiveCall = true
+        controller.handleApplicationDidResignActive()
+        expectEqual(reloadedReasons.count, 0, "active call blocks deferred background reload")
+
+        inActiveCall = false
+        controller.handleApplicationDidResignActive()
+        expectEqual(reloadedReasons, ["deferred-background"], "resignActive flushes deferred reload when idle")
+        expectTrue(!controller.reloadPending, "reloadPending cleared after flush")
+
+        // Login active blocks automatic reload
+        loginActive = true
+        appActive = false
+        controller.handleTimerFired()
+        expectEqual(reloadedReasons.count, 1, "login active blocks automatic timer reload")
+        loginActive = false
+
+        // WebContent termination recovers [1, 3, 10] and stops on 4th consecutive crash
+        scheduled.removeAll()
+        controller.handleWebContentProcessTerminated()
+        controller.handleWebContentProcessTerminated()
+        controller.handleWebContentProcessTerminated()
+        controller.handleWebContentProcessTerminated()
+        expectEqual(scheduled.map(\.delay), [1, 3, 10], "process recovery backoff is [1, 3, 10]")
+        expectEqual(controller.processRecoveryAttempts, 3, "process recovery capped at 3 attempts")
+
+        // Execute queued recovery item -> reloads
+        scheduled.last?.item.perform()
+        expectEqual(reloadedReasons.last, "process-terminated-2", "scheduled process recovery triggers reload")
+
+        // Manual reload cancels pending work and resets retry & recovery counters
+        controller.didFailNavigation(offlineError)
+        controller.manualReload()
+        expectEqual(reloadedReasons.last, "manual", "manualReload triggers reload")
+        expectEqual(controller.retryAttempts, 0, "manualReload resets retryAttempts")
+        expectEqual(controller.processRecoveryAttempts, 0, "manualReload resets processRecoveryAttempts")
+
+        loadedURL = false
+        scheduled.removeAll()
+        controller.handleNetworkStatus(isConnected: true)
+        expectEqual(scheduled.map(\.delay), [1], "connected with nil url schedules network-restored reload")
+        controller.stop()
+    }
+
+    static func testWindowChromeControllerThemeAndDragGuard() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        window.contentView = container
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let webView = GoofyWebView(frame: .zero, configuration: config)
+        let chrome = WindowChromeController()
+        chrome.install(in: container, webView: webView) { 1.0 }
+        chrome.configure(window: window)
+
+        expectTrue(window.standardWindowButton(.closeButton)?.isHidden == true, "chrome hides close button")
+        expectTrue(window.toolbar == nil, "chrome clears toolbar")
+        expectTrue(chrome.applyTheme(backgroundColor: "rgb(37, 39, 40)"), "dark theme applied")
+        expectTrue(chrome.trafficLightsView.isDarkSurface, "dark theme sets isDarkSurface true")
+        expectTrue(chrome.applyTheme(backgroundColor: "rgb(255, 255, 255)"), "light theme applied")
+        expectTrue(!chrome.trafficLightsView.isDarkSurface, "light theme sets isDarkSurface false")
+        expectTrue(!chrome.applyTheme(backgroundColor: "transparent"), "invalid theme rejected")
+        expectTrue(WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: []), "chrome accepts unmodified single click")
+        expectTrue(!WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.command]), "chrome rejects command click")
+
+        chrome.stop()
+        window.close()
+    }
+
+    static func testZoomLevelClamping() {
+        expectEqual(ViewController.resolvedZoomLevel(stored: 0), 1.0, "default zoom when unset")
+        expectEqual(ViewController.resolvedZoomLevel(stored: 0.1), 0.5, "stored zoom clamped to min 0.5")
+        expectEqual(ViewController.resolvedZoomLevel(stored: 5.0), 3.0, "stored zoom clamped to max 3.0")
+        expectEqual(ViewController.resolvedZoomLevel(stored: 1.5), 1.5, "normal stored zoom preserved")
+        expectEqual(ViewController.clampZoomLevel(0.2), 0.5, "clamp min 0.5")
+        expectEqual(ViewController.clampZoomLevel(4.2), 3.0, "clamp max 3.0")
+        expectEqual(ViewController.clampZoomLevel(1.25), 1.25, "clamp preserves in-range")
+    }
+
+    static func testPermissionDeniedAlertInfo() {
+        let cam = ViewController.permissionDeniedAlertInfo(for: [.video])
+        expectEqual(cam.deviceName, "camera", "camera deviceName")
+        expectEqual(cam.settingsPane, "Camera", "camera settingsPane")
+        expectTrue(cam.urlString.hasSuffix("Privacy_Camera"), "camera settings URL")
+
+        let mic = ViewController.permissionDeniedAlertInfo(for: [.audio])
+        expectEqual(mic.deviceName, "microphone", "mic deviceName")
+        expectEqual(mic.settingsPane, "Microphone", "mic settingsPane")
+        expectTrue(mic.urlString.hasSuffix("Privacy_Microphone"), "mic settings URL")
+
+        let both = ViewController.permissionDeniedAlertInfo(for: [.video, .audio])
+        expectEqual(both.deviceName, "camera and microphone", "both deviceName")
+        expectEqual(both.settingsPane, "Camera and Microphone", "both settingsPane wording")
+        expectTrue(both.urlString.hasSuffix("Privacy_Camera"), "both settings URL")
+
+        let none = ViewController.permissionDeniedAlertInfo(for: [])
+        expectEqual(none.deviceName, "media device", "unknown deviceName")
+        expectTrue(none.settingsPane == nil, "unknown settingsPane is nil")
+    }
+
+    static func testPrepareDownloadDestination(repoDir: URL) {
+        let fm = FileManager.default
+        let missingURL = repoDir.appendingPathComponent(".goofy-missing-\(UUID().uuidString).txt")
+        do {
+            let result = try ViewController.prepareDownloadDestination(at: missingURL)
+            expectTrue(result == nil, "non-existent download destination returns nil")
+        } catch {
+            failed += 1
+            print("FAIL non-existent download destination threw: \(error)")
+        }
+
+        let existingURL = repoDir.appendingPathComponent(".goofy-trash-test-\(UUID().uuidString).txt")
+        let payload = Data("original-file-bytes".utf8)
+        do {
+            try payload.write(to: existingURL)
+            let trashedURL = try ViewController.prepareDownloadDestination(at: existingURL)
+            expectTrue(!fm.fileExists(atPath: existingURL.path), "original path cleared for WKDownload")
+            if let trashedURL {
+                expectTrue(fm.fileExists(atPath: trashedURL.path), "existing file moved to Trash")
+                let trashedData = try? Data(contentsOf: trashedURL)
+                expectEqual(trashedData, payload, "trashed file kept original bytes")
+                try? fm.removeItem(at: trashedURL)
+            } else {
+                failed += 1
+                print("FAIL expected trashedURL to be non-nil on macOS")
+            }
+        } catch {
+            try? fm.removeItem(at: existingURL)
+            failed += 1
+            print("FAIL prepareDownloadDestination threw: \(error)")
+        }
+    }
+
+    static func testSafariLoginControllerCloseCleanup() {
+        let controller = SafariLoginController()
+        var completions: [Bool] = []
+        controller.startLogin { loggedIn in
+            completions.append(loggedIn)
+        }
+
+        let loginWindow = NSApplication.shared.windows.first { $0.title == "Login to Facebook" }
+        expectTrue(loginWindow != nil, "SafariLoginController opens login window")
+        guard let window = loginWindow else { return }
+
+        window.close()
+        _ = pumpUntil(timeout: 0.3) { !completions.isEmpty }
+        expectEqual(completions, [false], "closing login window fires completion(false) once")
+        expectTrue(window.delegate == nil, "window.delegate cleared after close")
+
+        window.close()
+        _ = pumpUntil(timeout: 0.2) { false }
+        expectEqual(completions, [false], "second close does not double-fire completion")
+    }
+
+    static func testWebViewEndToEnd(repoDir: URL) {
+        let cssURL = repoDir.appendingPathComponent("goofy/style.css")
+        let jsURL = repoDir.appendingPathComponent("goofy/content.js")
+
+        guard let cssContent = try? String(contentsOf: cssURL, encoding: .utf8),
+            let jsContent = try? String(contentsOf: jsURL, encoding: .utf8)
+        else {
+            failed += 1
+            print("FAIL could not read style.css or content.js from \(repoDir.path)")
+            return
+        }
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+
+        let capture = CaptureHandler()
+        let ucc = WKUserContentController()
+        ucc.add(WeakScriptMessageHandler(capture), contentWorld: .defaultClient, name: "goofy")
+
+        let escapedCSS = cssContent
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "`", with: "\\`")
+            .replacingOccurrences(of: "$", with: "\\$")
+        let cssScript = WKUserScript(
+            source: """
+                (function() {
+                    const style = document.createElement('style');
+                    style.textContent = `\(escapedCSS)`;
+                    (document.head || document.documentElement).appendChild(style);
+                })();
+                """,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        )
+        ucc.addUserScript(cssScript)
+
+        let jsScript = WKUserScript(
+            source: jsContent,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true,
+            in: .defaultClient
+        )
+        ucc.addUserScript(jsScript)
+        configuration.userContentController = ucc
+
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: configuration)
+        let navWaiter = NavWaiter()
+        webView.navigationDelegate = navWaiter
+
+        let html = """
+            <!doctype html>
+            <html>
+            <body style="background-color: rgb(28, 28, 29)">
+              <div role="banner">Facebook Header<div role="navigation" id="banner-nav"></div></div>
+              <div role="tablist">
+                <button role="tab" id="tab-inbox" aria-selected="true">Inbox</button>
+                <button role="tab" id="tab-other" aria-selected="false">Other</button>
+              </div>
+              <div role="navigation">
+                <header style="display: flex; justify-content: flex-start;">
+                  <button type="button">Back</button>
+                  <h1 class="html-h1">Marketplace</h1>
+                </header>
+                <div role="grid" id="chat-grid">
+                  <div role="row">
+                    <a href="/messages/t/old1">
+                      <span class="xlyipyv">Alice</span>
+                      <div class="xi81zsa"><span>Existing unread</span></div>
+                      <div role="button"><span class="x1spa7qu"></span></div>
+                    </a>
+                  </div>
+                  <div role="row">
+                    <a href="/messages/t/chat2">
+                      <span class="xlyipyv">Bob</span>
+                      <div class="xi81zsa"><span>Already read</span></div>
+                    </a>
+                  </div>
+                </div>
+              </div>
+              <script>
+                document.addEventListener('click', (e) => {
+                  const a = e.target.closest('a[href]');
+                  if (a) {
+                    e.preventDefault();
+                    window.__clickedHref = a.getAttribute('href');
+                  }
+                });
+              </script>
+            </body>
+            </html>
+            """
+
+        webView.loadHTMLString(html, baseURL: URL(string: "https://www.facebook.com/messages/")!)
+        expectTrue(pumpUntil(timeout: 10.0) { navWaiter.finished }, "synthetic page finished loading")
+        expectTrue(navWaiter.failedError == nil, "synthetic page loaded without error")
+
+        // (a) style.css hides [role="banner"] while preserving h1.html-h1 and header alignment
+        let (bannerDisplay, bannerErr) = evalJS(
+            webView,
+            "getComputedStyle(document.querySelector('[role=\"banner\"]')).display"
+        )
+        let (h1Display, h1Err) = evalJS(
+            webView,
+            "getComputedStyle(document.querySelector('h1.html-h1')).display"
+        )
+        let (headerJustify, headerErr) = evalJS(
+            webView,
+            "getComputedStyle(document.querySelector('[role=\"navigation\"] header')).justifyContent"
+        )
+        expectTrue(bannerErr == nil && h1Err == nil && headerErr == nil, "computed style check succeeded")
+        expectEqual(bannerDisplay as? String, "none", "style.css hides banner")
+        expectTrue((h1Display as? String) != "none", "style.css does not hide h1.html-h1")
+        expectTrue((headerJustify as? String) != "flex-end", "style.css does not force header flex-end")
+
+        // Header receives 38px left padding, respects --goofy-traffic-lights-inset, and clears in fullscreen
+        let (defaultPadL, defaultPadErr) = evalJS(
+            webView,
+            "getComputedStyle(document.querySelector('[role=\"navigation\"] header')).paddingLeft"
+        )
+        expectTrue(defaultPadErr == nil, "default header paddingLeft check succeeded")
+        expectEqual(defaultPadL as? String, "38px", "style.css shifts sidebar header right by 38px")
+
+        let (zoomedPadL, zoomedPadErr) = evalJS(
+            webView,
+            """
+            (() => {
+              document.documentElement.style.setProperty('--goofy-traffic-lights-inset', '76px');
+              return getComputedStyle(document.querySelector('[role="navigation"] header')).paddingLeft;
+            })();
+            """
+        )
+        expectTrue(zoomedPadErr == nil, "zoomed header paddingLeft check succeeded")
+        expectEqual(zoomedPadL as? String, "76px", "header padding tracks --goofy-traffic-lights-inset")
+
+        let (fsPadL, fsPadErr) = evalJS(
+            webView,
+            """
+            (() => {
+              document.documentElement.classList.add('goofy-fullscreen');
+              const pad = getComputedStyle(document.querySelector('[role="navigation"] header')).paddingLeft;
+              document.documentElement.classList.remove('goofy-fullscreen');
+              document.documentElement.style.removeProperty('--goofy-traffic-lights-inset');
+              return pad;
+            })();
+            """
+        )
+        expectTrue(fsPadErr == nil, "fullscreen header paddingLeft check succeeded")
+        expectEqual(fsPadL as? String, "0px", "goofy-fullscreen restores header paddingLeft")
+
+        // Comet hidden-subtree Marketplace -> Back reproduction (hidden cached <header> & unread dots ignored)
+        let (cometResult, cometErr) = evalJS(
+            webView,
+            """
+            return (() => {
+              const origNav = Array.from(document.querySelectorAll('[role="navigation"]')).find(
+                (el) => !el.closest('[role="banner"]')
+              );
+              const origTablist = document.querySelector('[role="tablist"]');
+              origNav.style.display = 'none';
+              origTablist.style.display = 'none';
+
+              const routeMp = document.createElement('div');
+              routeMp.id = 'route-marketplace';
+              routeMp.style.cssText = 'position:fixed;top:0;left:0;width:360px;height:600px;display:none;';
+              routeMp.innerHTML = `
+                <div role="navigation" style="height:600px;">
+                  <header id="mp-header" style="height:49px;"><button type="button">Back</button><h1 class="html-h1">Marketplace</h1></header>
+                  <div role="grid" id="mp-grid">
+                    <div role="row"><a href="/messages/t/mp1"><div role="button"><span class="x1spa7qu"></span></div></a></div>
+                    <div role="row"><a href="/messages/t/mp2"><div role="button"><span class="x1spa7qu"></span></div></a></div>
+                    <div role="row"><a href="/messages/t/mp3"><div role="button"><span class="x1spa7qu"></span></div></a></div>
+                  </div>
+                </div>
+              `;
+
+              const routeInbox = document.createElement('div');
+              routeInbox.id = 'route-inbox';
+              routeInbox.style.cssText = 'position:fixed;top:0;left:0;width:360px;height:600px;display:block;';
+              routeInbox.innerHTML = `
+                <div role="tablist"><button role="tab" aria-selected="true">Inbox</button></div>
+                <div role="navigation" style="height:600px;">
+                  <div id="chats-header" style="height:49px;"><h1 class="html-h1">Chats</h1></div>
+                  <div role="grid" id="inbox-grid">
+                    <div role="row"><a href="/messages/t/in1"><div role="button"><span class="x1spa7qu"></span></div></a></div>
+                  </div>
+                </div>
+              `;
+
+              document.body.prepend(routeMp, routeInbox);
+
+              // Phase 1: Inbox visible, Marketplace cached hidden earlier in DOM
+              window.__GOOFY.markSidebarHeader();
+              const p1ChatsMarked = document.getElementById('chats-header').getAttribute('data-goofy-header');
+              const p1ChatsPad = getComputedStyle(document.getElementById('chats-header')).paddingLeft;
+              const p1MpMarked = document.getElementById('mp-header').getAttribute('data-goofy-header');
+              const savedSnapshots = window.__GOOFY.threadSnapshots;
+              window.__GOOFY.threadSnapshots = null;
+              const p1Unread = window.__GOOFY.checkForNewMessages(document.getElementById('inbox-grid'));
+              window.__GOOFY.threadSnapshots = savedSnapshots;
+
+              // Phase 2: Switch to Marketplace (Inbox hidden)
+              routeInbox.style.display = 'none';
+              routeMp.style.display = 'block';
+              window.__GOOFY.markSidebarHeader();
+              const p2MpMarked = document.getElementById('mp-header').getAttribute('data-goofy-header');
+              const p2MpPad = getComputedStyle(document.getElementById('mp-header')).paddingLeft;
+              const p2ChatsMarked = document.getElementById('chats-header').getAttribute('data-goofy-header');
+
+              // Phase 3: Back to Inbox (Marketplace stays hidden cached in DOM)
+              routeMp.style.display = 'none';
+              routeInbox.style.display = 'block';
+              window.__GOOFY.markSidebarHeader();
+              const p3ChatsMarked = document.getElementById('chats-header').getAttribute('data-goofy-header');
+              const p3ChatsPad = getComputedStyle(document.getElementById('chats-header')).paddingLeft;
+              const p3MpMarked = document.getElementById('mp-header').getAttribute('data-goofy-header');
+
+              routeMp.remove();
+              routeInbox.remove();
+              origNav.style.display = '';
+              origTablist.style.display = '';
+              window.__GOOFY.markSidebarHeader();
+
+              return { p1ChatsMarked, p1ChatsPad, p1MpMarked, p1Unread, p2MpMarked, p2MpPad, p2ChatsMarked, p3ChatsMarked, p3ChatsPad, p3MpMarked };
+            })();
+            """,
+            in: .defaultClient
+        )
+        expectTrue(cometErr == nil, "Comet Marketplace->Back check succeeded")
+        let cometDict = cometResult as? [String: Any]
+        expectEqual(cometDict?["p1ChatsMarked"] as? String, "true", "phase 1 marks visible Chats header")
+        expectEqual(cometDict?["p1ChatsPad"] as? String, "38px", "phase 1 pads Chats header 38px")
+        expectTrue(cometDict?["p1MpMarked"] == nil || cometDict?["p1MpMarked"] is NSNull, "phase 1 skips hidden Marketplace header")
+        expectEqual(cometDict?["p1Unread"] as? Int, 1, "phase 1 counts only visible Inbox unread dot (1, not 3 hidden)")
+        expectEqual(cometDict?["p2MpMarked"] as? String, "true", "phase 2 marks visible Marketplace header")
+        expectEqual(cometDict?["p2MpPad"] as? String, "38px", "phase 2 pads Marketplace header 38px")
+        expectTrue(cometDict?["p2ChatsMarked"] == nil || cometDict?["p2ChatsMarked"] is NSNull, "phase 2 unmarks hidden Chats header")
+        expectEqual(cometDict?["p3ChatsMarked"] as? String, "true", "phase 3 restores Chats header after Back")
+        expectEqual(cometDict?["p3ChatsPad"] as? String, "38px", "phase 3 restores 38px pad on Chats header after Back")
+        expectTrue(cometDict?["p3MpMarked"] == nil || cometDict?["p3MpMarked"] is NSNull, "phase 3 unmarks cached hidden Marketplace header")
+
+        // Real WebKit dead-space dragging & header double-click zoom
+        let dragCount: () -> Int = {
+            capture.messages.filter { $0["type"] as? String == "startWindowDrag" }.count
+        }
+        let zoomCount: () -> Int = {
+            capture.messages.filter { $0["type"] as? String == "toggleWindowZoom" }.count
+        }
+        let (_, dragSetupErr) = evalJS(
+            webView,
+            """
+            (() => {
+              const headerDead = document.createElement('div');
+              headerDead.id = 'drag-header-dead';
+              headerDead.style.cssText = 'position:fixed;top:0;left:200px;width:100px;height:40px;';
+              const chatDead = document.createElement('div');
+              chatDead.id = 'drag-chat-dead';
+              chatDead.style.cssText = 'position:fixed;top:200px;left:400px;width:100px;height:100px;';
+              const btn = document.createElement('button');
+              btn.id = 'drag-btn';
+              btn.textContent = 'Click';
+              const link = document.createElement('a');
+              link.id = 'drag-link';
+              link.href = 'https://example.com';
+              link.textContent = 'Link';
+              const input = document.createElement('input');
+              input.id = 'drag-input';
+              const span = document.createElement('span');
+              span.id = 'drag-text';
+              span.textContent = 'Selectable message text';
+              const multiLine = document.createElement('div');
+              multiLine.setAttribute('dir', 'auto');
+              multiLine.innerHTML = '<span>Line 1</span><br><span>Line 2</span>';
+              const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+              const focusable = document.createElement('div');
+              focusable.setAttribute('tabindex', '0');
+              document.body.append(headerDead, chatDead, btn, link, input, span, multiLine, svg, focusable);
+
+              const fireDrag = (el, x, y) => {
+                el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: x, clientY: y }));
+                el.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: x + 10, clientY: y }));
+                el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: x + 10, clientY: y }));
+              };
+              fireDrag(headerDead, 220, 20);
+              fireDrag(chatDead, 420, 220);
+              fireDrag(btn, 10, 10);
+              fireDrag(link, 10, 10);
+              fireDrag(input, 10, 10);
+              fireDrag(span, 10, 10);
+              fireDrag(multiLine, 10, 10);
+              fireDrag(svg, 10, 10);
+              fireDrag(focusable, 10, 10);
+              headerDead.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: 220, clientY: 24 }));
+              headerDead.remove();
+              chatDead.remove();
+              btn.remove();
+              link.remove();
+              input.remove();
+              span.remove();
+              multiLine.remove();
+              svg.remove();
+              focusable.remove();
+            })();
+            """
+        )
+        expectTrue(dragSetupErr == nil, "dead-space drag dispatch succeeded")
+        expectTrue(pumpUntil(timeout: 3.0) { dragCount() == 2 }, "only header & chat dead-space drags post startWindowDrag (got \(dragCount()))")
+        expectTrue(pumpUntil(timeout: 3.0) { zoomCount() == 1 }, "header dead-space dblclick posts toggleWindowZoom (got \(zoomCount()))")
+
+        // markSidebarHeader fallback marks non-<header> sub-page bar and shifts it right by 38px
+        let (fallbackResult, fallbackErr) = evalJS(
+            webView,
+            """
+            return (() => {
+              const nav = Array.from(document.querySelectorAll('[role="navigation"]')).find(
+                (el) => !el.closest('[role="banner"]')
+              );
+              const oldHeader = nav.querySelector('header');
+              const wrapper = document.createElement('div');
+              wrapper.id = 'subpage-header';
+              wrapper.innerHTML = '<button type="button">Back</button><h1 class="html-h1">Marketplace</h1>';
+              oldHeader.replaceWith(wrapper);
+              window.__GOOFY.markSidebarHeader();
+              const marked = wrapper.getAttribute('data-goofy-header');
+              const pad = getComputedStyle(wrapper).paddingLeft;
+              wrapper.replaceWith(oldHeader);
+              window.__GOOFY.markSidebarHeader();
+              return { marked, pad };
+            })();
+            """,
+            in: .defaultClient
+        )
+        expectTrue(fallbackErr == nil, "fallback sub-page header check succeeded")
+        let fallbackDict = fallbackResult as? [String: Any]
+        expectEqual(fallbackDict?["marked"] as? String, "true", "fallback sub-page bar marked with data-goofy-header")
+        expectEqual(fallbackDict?["pad"] as? String, "38px", "fallback sub-page bar receives 38px paddingLeft")
+
+        let themeMessages: () -> [String] = {
+            capture.messages.compactMap { $0["type"] as? String == "theme" ? $0["backgroundColor"] as? String : nil }
+        }
+        expectTrue(
+            pumpUntil(timeout: 3.0) { themeMessages() == ["rgb(28, 28, 29)"] },
+            "content.js posts initial dark theme color"
+        )
+
+        // (b) onSetup emits badge count 1, 0 notifications, and privacy-safe Health(setup) log
+        expectTrue(pumpUntil(timeout: 3.0) { capture.badgeCounts == [1] }, "onSetup emits initial badge count 1")
+        expectEqual(capture.notifications.count, 0, "onSetup silences pre-existing unread thread")
+        let logMessages = capture.messages.compactMap { $0["type"] as? String == "log" ? $0["message"] as? String : nil }
+        let healthSetupLog = logMessages.first { $0.contains("Health(setup):") }
+        expectTrue(healthSetupLog != nil, "Health(setup) log delivered through WeakScriptMessageHandler")
+        if let healthSetupLog {
+            expectTrue(healthSetupLog.contains("bannerHidden=true"), "health log confirms bannerHidden=true")
+            expectTrue(healthSetupLog.contains("tablist=true"), "health log confirms tablist=true")
+            expectTrue(healthSetupLog.contains("inboxActive=true"), "health log confirms inboxActive=true")
+            expectTrue(healthSetupLog.contains("rows=2"), "health log confirms rows=2")
+            expectTrue(healthSetupLog.contains("titles=2"), "health log confirms titles=2")
+            expectTrue(healthSetupLog.contains("snippets=2"), "health log confirms snippets=2")
+            expectTrue(healthSetupLog.contains("unread=1"), "health log confirms unread=1")
+            expectTrue(healthSetupLog.contains("theme=rgb(28, 28, 29)"), "health log includes theme color")
+            expectTrue(!healthSetupLog.contains("Alice") && !healthSetupLog.contains("Existing unread"), "health log omits private text")
+        }
+
+        // Switching body background color emits updated light theme message
+        let (_, lightErr) = evalJS(
+            webView,
+            "document.body.style.backgroundColor = 'rgb(255, 255, 255)';"
+        )
+        expectTrue(lightErr == nil, "switched body background to light mode")
+        expectTrue(
+            pumpUntil(timeout: 3.0) { themeMessages() == ["rgb(28, 28, 29)", "rgb(255, 255, 255)"] },
+            "content.js posts updated light theme color"
+        )
+
+        // (c) Prepending a new unread row emits 1 notification after debounce and updates badge to 2
+        let (_, prependErr) = evalJS(
+            webView,
+            """
+            (() => {
+              const grid = document.getElementById('chat-grid');
+              const row = document.createElement('div');
+              row.setAttribute('role', 'row');
+              row.innerHTML = `
+                <a href="/messages/t/new1">
+                  <span class="xlyipyv">Carol</span>
+                  <div class="xi81zsa"><span id="carol-snippet">Hey there</span></div>
+                  <div role="button"><span class="x1spa7qu"></span></div>
+                </a>
+              `;
+              grid.prepend(row);
+            })();
+            """
+        )
+        expectTrue(prependErr == nil, "prepended new unread row")
+        expectTrue(pumpUntil(timeout: 3.0) { capture.notifications.count == 1 }, "new unread row notifies after debounce")
+        expectEqual(capture.notifications.first?["title"] as? String, "Carol", "notification title is Carol")
+        expectEqual(capture.notifications.first?["body"] as? String, "Hey there", "notification body matches")
+        expectEqual(capture.notifications.first?["threadKey"] as? String, "/messages/t/new1", "notification threadKey matches")
+        expectEqual(capture.badgeCounts, [1, 2], "badge updates from 1 to 2")
+
+        // (d) Pure characterData mutation on Carol's snippet emits 2nd notification and 0 redundant badge IPC
+        let (_, charErr) = evalJS(
+            webView,
+            "document.getElementById('carol-snippet').firstChild.nodeValue = 'Second text-only message';"
+        )
+        expectTrue(charErr == nil, "mutated textNode.nodeValue")
+        expectTrue(pumpUntil(timeout: 3.0) { capture.notifications.count == 2 }, "characterData mutation notifies")
+        expectEqual(capture.notifications.last?["body"] as? String, "Second text-only message", "follow-up notification body matches")
+        expectEqual(capture.badgeCounts, [1, 2], "no redundant badge IPC on same unread count")
+
+        // (e) Switching away from Inbox tab suppresses new notifications and badge updates
+        let (_, tabErr) = evalJS(
+            webView,
+            """
+            (() => {
+              document.getElementById('tab-inbox').setAttribute('aria-selected', 'false');
+              document.getElementById('tab-other').setAttribute('aria-selected', 'true');
+              const grid = document.getElementById('chat-grid');
+              const row = document.createElement('div');
+              row.setAttribute('role', 'row');
+              row.innerHTML = `
+                <a href="/messages/t/archived">
+                  <span class="xlyipyv">Archived</span>
+                  <div class="xi81zsa"><span>Old archived</span></div>
+                  <div role="button"><span class="x1spa7qu"></span></div>
+                </a>
+              `;
+              grid.prepend(row);
+            })();
+            """
+        )
+        expectTrue(tabErr == nil, "switched tab and prepended archived row")
+        _ = pumpUntil(timeout: 0.5) { false }
+        expectEqual(capture.notifications.count, 2, "non-Inbox tab emits 0 new notifications")
+        expectEqual(capture.badgeCounts, [1, 2], "non-Inbox tab emits 0 new badge messages")
+
+        // (f) callAsyncJavaScript navigateToThread handles quotes/backslashes safely and blocks javascript:
+        let specialKey = "/messages/t/special\"\\test"
+        let (_, addSpecialErr) = evalJS(
+            webView,
+            """
+            (() => {
+              const grid = document.getElementById('chat-grid');
+              const row = document.createElement('div');
+              row.setAttribute('role', 'row');
+              const a = document.createElement('a');
+              a.setAttribute('href', '/messages/t/special"\\\\test');
+              a.textContent = 'Special';
+              row.appendChild(a);
+              grid.appendChild(row);
+            })();
+            """
+        )
+        expectTrue(addSpecialErr == nil, "added special-character link")
+
+        var navDone = false
+        var navError: Error?
+        webView.callAsyncJavaScript(
+            "window.__GOOFY.navigateToThread(threadKey);",
+            arguments: ["threadKey": specialKey],
+            in: nil,
+            in: .defaultClient
+        ) { result in
+            if case .failure(let e) = result {
+                navError = e
+            }
+            navDone = true
+        }
+        expectTrue(pumpUntil(timeout: 5.0) { navDone }, "callAsyncJavaScript completed for specialKey")
+        expectTrue(navError == nil, "callAsyncJavaScript had no error for specialKey")
+
+        let (clickedHref, clickedErr) = evalJS(webView, "window.__clickedHref")
+        expectTrue(clickedErr == nil, "read window.__clickedHref")
+        expectEqual(clickedHref as? String, specialKey, "exact specialKey link clicked")
+
+        var xssDone = false
+        var xssError: Error?
+        webView.callAsyncJavaScript(
+            "window.__GOOFY.navigateToThread(threadKey);",
+            arguments: ["threadKey": "javascript:window.__xss=1"],
+            in: nil,
+            in: .defaultClient
+        ) { result in
+            if case .failure(let e) = result {
+                xssError = e
+            }
+            xssDone = true
+        }
+        expectTrue(pumpUntil(timeout: 5.0) { xssDone }, "callAsyncJavaScript completed for javascript: payload")
+        expectTrue(xssError == nil, "callAsyncJavaScript had no error for javascript: payload")
+
+        let (xssValue, xssReadErr) = evalJS(webView, "typeof window.__xss")
+        expectTrue(xssReadErr == nil, "read typeof window.__xss")
+        expectEqual(xssValue as? String, "undefined", "javascript: payload did not execute")
+
+        // (g) Muted thread, self-sent You: behind screen-reader span, and emoji img alt conversion
+        let (_, restoreTabErr) = evalJS(
+            webView,
+            """
+            (() => {
+              document.getElementById('tab-inbox').setAttribute('aria-selected', 'true');
+              document.getElementById('tab-other').setAttribute('aria-selected', 'false');
+              const arch = document.querySelector('a[href="/messages/t/archived"]');
+              if (arch) arch.closest('[role="row"]').remove();
+            })();
+            """
+        )
+        expectTrue(restoreTabErr == nil, "restored inbox tab for suppression/emoji checks")
+        let notifCountBefore = capture.notifications.count
+
+        let (_, mutedErr) = evalJS(
+            webView,
+            """
+            (() => {
+              const grid = document.getElementById('chat-grid');
+              const row = document.createElement('div');
+              row.setAttribute('role', 'row');
+              row.innerHTML = `
+                <a href="/messages/t/muted1">
+                  <span class="xlyipyv">Muted Group</span>
+                  <div class="xi81zsa"><span>Muted noise</span></div>
+                  <svg class="x14rh7hd"></svg>
+                  <div role="button"><span class="x1spa7qu"></span></div>
+                </a>
+              `;
+              grid.prepend(row);
+            })();
+            """
+        )
+        expectTrue(mutedErr == nil, "prepended muted unread row")
+        _ = pumpUntil(timeout: 0.5) { false }
+        expectEqual(capture.notifications.count, notifCountBefore, "muted unread row emits 0 notifications")
+
+        let (_, selfErr) = evalJS(
+            webView,
+            """
+            (() => {
+              const grid = document.getElementById('chat-grid');
+              const row = document.createElement('div');
+              row.setAttribute('role', 'row');
+              row.innerHTML = `
+                <a href="/messages/t/self1">
+                  <span class="xlyipyv">Me</span>
+                  <div class="xi81zsa"><span><span class="x1i1rx1s">Unread: </span>You: hi</span></div>
+                  <div role="button"><span class="x1spa7qu"></span></div>
+                </a>
+              `;
+              grid.prepend(row);
+            })();
+            """
+        )
+        expectTrue(selfErr == nil, "prepended self-sent unread row")
+        _ = pumpUntil(timeout: 0.5) { false }
+        expectEqual(capture.notifications.count, notifCountBefore, "self-sent You: row behind screen-reader span emits 0 notifications")
+
+        let (_, emojiErr) = evalJS(
+            webView,
+            """
+            (() => {
+              const grid = document.getElementById('chat-grid');
+              const row = document.createElement('div');
+              row.setAttribute('role', 'row');
+              row.innerHTML = `
+                <a href="/messages/t/emoji1">
+                  <span class="xlyipyv">Dana</span>
+                  <div class="xi81zsa"><span><span class="x1i1rx1s">Unread: </span>Nice <img alt="(Y)"><img alt="❤"></span></div>
+                  <div role="button"><span class="x1spa7qu"></span></div>
+                </a>
+              `;
+              grid.prepend(row);
+            })();
+            """
+        )
+        expectTrue(emojiErr == nil, "prepended emoji unread row")
+        expectTrue(pumpUntil(timeout: 3.0) { capture.notifications.count == notifCountBefore + 1 }, "emoji unread row notifies")
+        expectEqual(capture.notifications.last?["title"] as? String, "Dana", "emoji notification title is Dana")
+        expectEqual(capture.notifications.last?["body"] as? String, "Nice 👍❤️", "emoji img alts converted cleanly")
+        expectEqual(capture.notifications.last?["threadKey"] as? String, "/messages/t/emoji1", "emoji notification threadKey matches")
+
+        // (h) newMessage() and focusSearch() click and focus DOM controls in .defaultClient
+        let (_, controlsErr) = evalJS(
+            webView,
+            """
+            (() => {
+              const nav = document.querySelector('[role="navigation"]');
+              const newLink = document.createElement('a');
+              newLink.setAttribute('href', '/messages/new/');
+              newLink.textContent = 'New';
+              newLink.addEventListener('click', (e) => {
+                e.preventDefault();
+                window.__newClicked = true;
+              });
+              nav.appendChild(newLink);
+
+              const search = document.createElement('input');
+              search.type = 'search';
+              search.addEventListener('click', () => { window.__searchClicked = true; });
+              search.addEventListener('focus', () => { window.__searchFocused = true; });
+              nav.appendChild(search);
+            })();
+            """
+        )
+        expectTrue(controlsErr == nil, "added newMessage link and search input")
+
+        let (_, newMsgErr) = evalJS(webView, "window.__GOOFY.newMessage();", in: .defaultClient)
+        let (_, focusErr) = evalJS(webView, "window.__GOOFY.focusSearch();", in: .defaultClient)
+        expectTrue(newMsgErr == nil && focusErr == nil, "invoked newMessage and focusSearch")
+        let (newClicked, _) = evalJS(webView, "window.__newClicked")
+        let (searchClicked, _) = evalJS(webView, "window.__searchClicked")
+        let (searchFocused, _) = evalJS(
+            webView,
+            "document.activeElement === document.querySelector('[role=\"navigation\"] input[type=\"search\"]')"
+        )
+        expectEqual(newClicked as? Bool, true, "newMessage clicked /messages/new/ link")
+        expectEqual(searchClicked as? Bool, true, "focusSearch clicked search input")
+        expectEqual(searchFocused as? Bool, true, "focusSearch focused search input")
+
+        // (i) Path traversal in navigateToThread does not navigate or click
+        let (_, clearClickErr) = evalJS(webView, "window.__clickedHref = null;")
+        expectTrue(clearClickErr == nil, "cleared window.__clickedHref")
+        var travDone = false
+        var travError: Error?
+        webView.callAsyncJavaScript(
+            "window.__GOOFY.navigateToThread(threadKey);",
+            arguments: ["threadKey": "/messages/../settings"],
+            in: nil,
+            in: .defaultClient
+        ) { result in
+            if case .failure(let e) = result {
+                travError = e
+            }
+            travDone = true
+        }
+        expectTrue(pumpUntil(timeout: 5.0) { travDone }, "callAsyncJavaScript completed for traversal payload")
+        expectTrue(travError == nil, "callAsyncJavaScript had no error for traversal payload")
+        let (afterTravClick, _) = evalJS(webView, "window.__clickedHref")
+        let (afterTravHref, _) = evalJS(webView, "window.location.href")
+        expectTrue(afterTravClick == nil || afterTravClick is NSNull, "traversal payload clicked no link")
+        expectEqual(afterTravHref as? String, "https://www.facebook.com/messages/", "traversal payload did not navigate")
+
+        // (j) Row without div.xi81zsa falls back to second span.xlyipyv for snippet
+        let notifBeforeFallback = capture.notifications.count
+        let (_, noXiErr) = evalJS(
+            webView,
+            """
+            (() => {
+              const grid = document.getElementById('chat-grid');
+              const row = document.createElement('div');
+              row.setAttribute('role', 'row');
+              row.innerHTML = `
+                <a href="/messages/t/noxi1">
+                  <span><span class="xlyipyv">Eve</span></span>
+                  <span><span class="xlyipyv">Fallback snippet</span></span>
+                  <div role="button"><span class="x1spa7qu"></span></div>
+                </a>
+              `;
+              grid.prepend(row);
+            })();
+            """
+        )
+        expectTrue(noXiErr == nil, "prepended fallback span.xlyipyv row")
+        expectTrue(pumpUntil(timeout: 3.0) { capture.notifications.count == notifBeforeFallback + 1 }, "fallback span.xlyipyv row notifies")
+        expectEqual(capture.notifications.last?["title"] as? String, "Eve", "fallback title is Eve")
+        expectEqual(capture.notifications.last?["body"] as? String, "Fallback snippet", "fallback snippet extracted from span.xlyipyv[1]")
+        expectEqual(capture.notifications.last?["threadKey"] as? String, "/messages/t/noxi1", "fallback threadKey matches")
+
+        ucc.removeScriptMessageHandler(forName: "goofy", contentWorld: .defaultClient)
+    }
+
+    static func main() {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let repoPath = CommandLine.arguments.count > 1
+            ? CommandLine.arguments[1]
+            : FileManager.default.currentDirectoryPath
+        let repoURL = URL(fileURLWithPath: repoPath)
+
+        testSafariUserAgent()
+        testWeakScriptMessageHandler()
+        testWeakScriptMessageHandlerForwardingAndPostDealloc()
+        testVerticalTrafficLightsAndTopDragStrip()
+        testVerticalTrafficLightsActionsAndDragGuard()
+        testReloadControllerLifecycle()
+        testWindowChromeControllerThemeAndDragGuard()
+        testZoomLevelClamping()
+        testPermissionDeniedAlertInfo()
+        testPrepareDownloadDestination(repoDir: repoURL)
+        testSafariLoginControllerCloseCleanup()
+        testWebViewEndToEnd(repoDir: repoURL)
+
+        print("WebKitIntegrationTests: \(passed) passed, \(failed) failed")
+        exit(failed > 0 ? 1 : 0)
+    }
+}
