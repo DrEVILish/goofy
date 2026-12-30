@@ -7,7 +7,6 @@
 //
 
 import Cocoa
-import os
 import WebKit
 
 final class CallWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {

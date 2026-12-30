@@ -40,6 +40,23 @@ enum WebViewHelpers {
         NSWorkspace.shared.open(url)
     }
 
+    static func windowsToRestore(allWindows: [NSWindow], mainWindow: NSWindow?) -> [NSWindow] {
+        // If login is active, focus only the login window so the hidden main
+        // window stays out of sight until login finishes.
+        let loginWindows = allWindows.filter { $0.delegate is SafariLoginController }
+        if !loginWindows.isEmpty {
+            return loginWindows
+        }
+        let callWindows = allWindows.filter { $0.delegate is CallWindowController }
+        if let mainWindow {
+            return [mainWindow] + callWindows.filter { $0 !== mainWindow }
+        }
+        if !callWindows.isEmpty {
+            return callWindows
+        }
+        return allWindows
+    }
+
     static func hasFacebookAuthCookie(completion: @escaping (Bool) -> Void) {
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
             let authenticated = cookies.contains { cookie in

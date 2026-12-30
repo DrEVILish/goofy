@@ -59,19 +59,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool)
         -> Bool
     {
-        // If login is active, focus only the login window so the hidden main
-        // window stays out of sight until login finishes.
-        let loginWindows = sender.windows.filter { $0.delegate is SafariLoginController }
-        let windowsToRestore: [NSWindow]
-        if !loginWindows.isEmpty {
-            windowsToRestore = loginWindows
-        } else if let mainWindow {
-            windowsToRestore = [mainWindow]
-        } else {
-            // Reopen window when dock icon clicked. `flag` is unreliable after a
-            // windowShouldClose -> orderOut cycle, so always restore each window.
-            windowsToRestore = sender.windows
-        }
+        // Reopen window when dock icon clicked. `flag` is unreliable after a
+        // windowShouldClose -> orderOut cycle, so always restore each selected window.
+        let windowsToRestore = WebViewHelpers.windowsToRestore(
+            allWindows: sender.windows, mainWindow: mainWindow)
         for window in windowsToRestore {
             if window.isMiniaturized {
                 window.deminiaturize(self)

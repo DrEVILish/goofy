@@ -5,7 +5,6 @@
 //  Created by Daniel Büchele on 02/01/2026.
 //
 
-import AVFoundation
 import Cocoa
 import os
 import UserNotifications
@@ -26,13 +25,6 @@ class ViewController: NSViewController {
 
     static func resolvedZoomLevel(stored: Double) -> CGFloat {
         stored == 0 ? 1.0 : clampZoomLevel(CGFloat(stored))
-    }
-
-    static func shouldAcceptMouseDownForDrag(
-        clickCount: Int, modifierFlags: NSEvent.ModifierFlags
-    ) -> Bool {
-        WindowChromeController.shouldAcceptMouseDownForDrag(
-            clickCount: clickCount, modifierFlags: modifierFlags)
     }
 
     private var zoomLevel: CGFloat {
@@ -441,6 +433,7 @@ extension ViewController: WKScriptMessageHandler {
         _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
     ) {
         guard message.name == messageHandlerName,
+            message.webView === self.webView,
             let body = message.body as? [String: Any],
             let type = body["type"] as? String
         else {
@@ -633,6 +626,7 @@ extension ViewController: WKUIDelegate {
             webView.load(navigationAction.request)
             return nil
         } else if GoofyPolicy.isCallPopupURL(url) {
+            configuration.userContentController = WKUserContentController()
             let controller = CallWindowController(configuration: configuration) {
                 [weak self] closed in
                 self?.callWindowControllers.removeAll { $0 === closed }
@@ -655,14 +649,6 @@ extension ViewController: WKUIDelegate {
     ) {
         WebViewHelpers.handleMediaCapturePermission(
             origin: origin, type: type, decisionHandler: decisionHandler)
-    }
-
-    typealias PermissionDeniedAlertInfo = WebViewHelpers.PermissionDeniedAlertInfo
-
-    static func permissionDeniedAlertInfo(for deniedTypes: [AVMediaType])
-        -> PermissionDeniedAlertInfo
-    {
-        WebViewHelpers.permissionDeniedAlertInfo(for: deniedTypes)
     }
 }
 

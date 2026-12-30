@@ -32,6 +32,7 @@ function createFakeEnvironment({
   contains = null,
   enableEvents = false,
   enableWindowEvents = false,
+  hidden = false,
 } = {}) {
   const messages = [];
   const observers = [];
@@ -49,6 +50,7 @@ function createFakeEnvironment({
   let currentNewMessageLinkPresent = newMessageLinkPresent;
   let currentSearchInputPresent = searchInputPresent;
   let currentPrefersDark = prefersDark;
+  let currentHidden = hidden;
   let newMessageClicked = false;
   let searchClicked = false;
   let searchFocused = false;
@@ -100,6 +102,9 @@ function createFakeEnvironment({
 
   const document = {
     body,
+    get hidden() {
+      return currentHidden;
+    },
     ...(documentElement ? { documentElement } : {}),
     ...(enableEvents
       ? {
@@ -139,6 +144,9 @@ function createFakeEnvironment({
         return currentGridPresent ? gridElement : null;
       }
       if (sel === 'a[href="/messages/new/"]') {
+        if (allElements && sel in allElements) {
+          return allElements[sel][0] ?? null;
+        }
         return currentNewMessageLinkPresent
           ? {
               click() {
@@ -170,6 +178,13 @@ function createFakeEnvironment({
       }
       if (sel === '[data-goofy-lightbox-control="true"]') {
         return markedLightboxControls ? markedLightboxControls() : [];
+      }
+      if (
+        sel === 'a[href="/messages/new/"]' ||
+        sel === '[role="navigation"] input[type="search"]'
+      ) {
+        const el = this.querySelector(sel);
+        return el ? [el] : [];
       }
       if (sel === '[role="main"]' || sel === '[role="dialog"]') {
         if (surfaceElements && sel in surfaceElements) {
@@ -371,6 +386,9 @@ function createFakeEnvironment({
     },
     setSearchInputPresent(value) {
       currentSearchInputPresent = value;
+    },
+    setHidden(value) {
+      currentHidden = Boolean(value);
     },
     getActionState() {
       return { newMessageClicked, searchClicked, searchFocused };
@@ -1538,7 +1556,7 @@ test("init click listener refreshes markSidebarHeader on navigation clicks and c
   });
 
   const handle = env.goofy.init();
-  assert.equal(env.getDocListenerCount(), 5);
+  assert.equal(env.getDocListenerCount(), 6);
   assert.equal(nextHeader.getAttribute("data-goofy-header"), null);
 
   // Clicking outside navigation does not schedule re-mark
@@ -1548,13 +1566,13 @@ test("init click listener refreshes markSidebarHeader on navigation clicks and c
   assert.equal(nextHeader.getAttribute("data-goofy-header"), null);
 
   // Clicking inside navigation schedules markSidebarHeader()
-  env.dispatchDocClick({ closest: (sel) => (sel === '[role="navigation"]' ? nav : null) });
+  env.dispatchDocClick({ closest: (sel) => (sel.includes('[role="navigation"]') ? nav : null) });
   env.flushTimeouts();
   assert.equal(nextHeader.getAttribute("data-goofy-header"), "true");
 
   // Pending click timer is cancelled and listener removed on disconnect
   nextHeader.removeAttribute("data-goofy-header");
-  env.dispatchDocClick({ closest: (sel) => (sel === '[role="navigation"]' ? nav : null) });
+  env.dispatchDocClick({ closest: (sel) => (sel.includes('[role="navigation"]') ? nav : null) });
   handle.disconnect();
   assert.equal(env.getDocListenerCount(), 0);
   env.flushTimeouts();
@@ -2525,4 +2543,244 @@ test("checkForNewMessages prunes threadSnapshots beyond MAX_THREAD_SNAPSHOTS whi
   assert.equal(env.goofy.threadSnapshots.size, 500);
   assert.equal(env.goofy.threadSnapshots.has("/messages/t/0"), false);
   assert.equal(env.goofy.threadSnapshots.has("/messages/t/extra"), true);
+});
+
+test("getTrafficLightsBounds scales overlap thresholds with zoom and stops 2x refresh churn", () => {
+  let insetValue = "19px";
+  const docEl = {
+    style: {
+      getPropertyValue(prop) {
+        return prop === "--goofy-traffic-lights-inset" ? insetValue : "";
+      },
+    },
+    classList: { contains: () => false },
+  };
+
+  const trackers = createMarkerTrackers();
+  const row = trackers.track(createTrackedNode("DIV"));
+  const heading = createTrackedNode("H1", { parentElement: row });
+  const backBtn = trackers.track(createTrackedNode("BUTTON", { parentElement: row }));
+  let btnRect = { left: 19, top: 10, width: 28, height: 28 };
+  let headingRect = { left: 35, top: 10, width: 120, height: 24 };
+  let markCalls = 0;
+
+  row.getBoundingClientRect = () => ({ left: 0, top: 0, width: 320, height: 48 });
+  row.contains = (node) => node === row || node === heading || node === backBtn;
+  heading.getBoundingClientRect = () => headingRect;
+  backBtn.getBoundingClientRect = () => btnRect;
+
+  const nav = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 700 }),
+    querySelectorAll(sel) {
+      if (sel === "header") return [];
+      if (sel === 'h1, h2, [role="heading"]') return [heading];
+      if (sel === '[role="button"], button, a') return [backBtn];
+      return [];
+    },
+  };
+  row.parentElement = nav;
+
+  const env = createFakeEnvironment({
+    documentElement: docEl,
+    allElements: { '[role="navigation"]': [nav] },
+    markedHeaders: trackers.markedHeaders,
+    markedLightboxControls: trackers.markedLightboxControls,
+    contains: (el) => el === row || el === heading || el === backBtn,
+  });
+
+  // 2.0x zoom (inset=19 -> maxLeft=17, maxTop=26)
+  assert.deepEqual(
+    { ...env.goofy.getTrafficLightsBounds() },
+    { inset: 19, maxLeft: 17, maxTop: 26 },
+  );
+
+  const origMark = env.goofy.markSidebarHeader.bind(env.goofy);
+  env.goofy.markSidebarHeader = () => {
+    markCalls += 1;
+    return origMark();
+  };
+
+  const handle = env.goofy.observeSidebarHeader();
+  assert.equal(markCalls, 1);
+
+  // Shifted controls at left=19 / left=35 must NOT re-trigger refresh at 2.0x zoom
+  env.runIntervals();
+  assert.equal(markCalls, 1);
+
+  // 0.5x zoom (inset=76 -> maxLeft=74, maxTop=104): button at left=50, top=70 IS caught
+  insetValue = "76px";
+  assert.deepEqual(
+    { ...env.goofy.getTrafficLightsBounds() },
+    { inset: 76, maxLeft: 74, maxTop: 104 },
+  );
+  headingRect = { left: 100, top: 10, width: 120, height: 24 };
+  btnRect = { left: 50, top: 70, width: 28, height: 28 };
+  env.runIntervals();
+  assert.equal(markCalls, 2);
+  assert.equal(row.getAttribute("data-goofy-header"), "true");
+
+  // Default fallback when CSS var is unset
+  insetValue = "";
+  assert.deepEqual(
+    { ...env.goofy.getTrafficLightsBounds() },
+    { inset: 38, maxLeft: 36, maxTop: 52 },
+  );
+
+  handle.disconnect();
+});
+
+test("focusSearch, newMessage, navigateToThread, and getSurfaceBackgroundColor prefer visible elements", () => {
+  const hiddenBanner = {};
+  const makeEl = ({ visible = true, inBanner = false, href = null } = {}) => {
+    let clicks = 0;
+    let focuses = 0;
+    return {
+      get clicks() {
+        return clicks;
+      },
+      get focuses() {
+        return focuses;
+      },
+      getAttribute(attr) {
+        return attr === "href" ? href : null;
+      },
+      closest(sel) {
+        return inBanner && sel === '[role="banner"]' ? hiddenBanner : null;
+      },
+      getBoundingClientRect() {
+        return visible ? { width: 100, height: 32 } : { width: 0, height: 0 };
+      },
+      click() {
+        clicks += 1;
+      },
+      focus() {
+        focuses += 1;
+      },
+    };
+  };
+
+  // Search: hidden input only -> does nothing; hidden + visible -> focuses visible only
+  const hiddenSearch = makeEl({ inBanner: true });
+  const visibleSearch = makeEl({ visible: true });
+  let searchList = [hiddenSearch];
+
+  const hiddenNew = makeEl({ visible: false, href: "/messages/new/" });
+  const visibleNew = makeEl({ visible: true, href: "/messages/new/" });
+  let newList = [hiddenNew, visibleNew];
+
+  const hiddenThread = makeEl({ visible: false, href: "/messages/t/42" });
+  const visibleThread = makeEl({ visible: true, href: "/messages/t/42" });
+  let linkList = [hiddenThread, visibleThread];
+
+  const hiddenNav = makeEl({ inBanner: true });
+  const visibleNav = makeEl({ visible: true });
+
+  const env = createFakeEnvironment({
+    allElements: {
+      get '[role="navigation"] input[type="search"]'() {
+        return searchList;
+      },
+      get 'a[href="/messages/new/"]'() {
+        return newList;
+      },
+      get "a[href]"() {
+        return linkList;
+      },
+      '[role="navigation"]': [hiddenNav, visibleNav],
+    },
+    computedStyles: (el) => {
+      if (el === hiddenNav) return { backgroundColor: "rgb(1, 2, 3)" };
+      if (el === visibleNav) return { backgroundColor: "rgb(37, 39, 40)" };
+      return { display: "block", visibility: "visible", backgroundColor: "transparent" };
+    },
+  });
+
+  // getSurfaceBackgroundColor skips hidden [role="banner"] nav
+  assert.equal(env.goofy.getSurfaceBackgroundColor(), "rgb(37, 39, 40)");
+
+  // focusSearch ignores hidden input
+  env.goofy.focusSearch();
+  assert.equal(hiddenSearch.clicks, 0);
+  assert.equal(hiddenSearch.focuses, 0);
+
+  // focusSearch focuses visible input when both exist
+  searchList = [hiddenSearch, visibleSearch];
+  env.goofy.focusSearch();
+  assert.equal(hiddenSearch.focuses, 0);
+  assert.equal(visibleSearch.clicks, 1);
+  assert.equal(visibleSearch.focuses, 1);
+
+  // newMessage prefers visible link; falls back to hidden SPA link without changing location.href
+  env.goofy.newMessage();
+  assert.equal(visibleNew.clicks, 1);
+  assert.equal(hiddenNew.clicks, 0);
+
+  newList = [hiddenNew];
+  const initialHref = env.location.href;
+  env.goofy.newMessage();
+  assert.equal(hiddenNew.clicks, 1);
+  assert.equal(env.location.href, initialHref);
+
+  // navigateToThread prefers visible link; falls back to hidden SPA link without changing location.href
+  env.goofy.navigateToThread("/messages/t/42");
+  assert.equal(visibleThread.clicks, 1);
+  assert.equal(hiddenThread.clicks, 0);
+
+  linkList = [hiddenThread];
+  env.goofy.navigateToThread("/messages/t/42");
+  assert.equal(hiddenThread.clicks, 1);
+  assert.equal(env.location.href, initialHref);
+});
+
+test("observeSidebarHeader pauses polling while hidden, refreshes on visibilitychange, and bursts on main/dialog clicks", () => {
+  const trackers = createMarkerTrackers();
+  const header = trackers.track(createTrackedNode("HEADER"));
+  header.getBoundingClientRect = () => ({ left: 0, top: 0, width: 320, height: 48 });
+  const nav = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 700 }),
+    querySelectorAll: (sel) => (sel === "header" ? [header] : []),
+  };
+
+  let markCalls = 0;
+  const env = createFakeEnvironment({
+    allElements: { '[role="navigation"]': [nav] },
+    markedHeaders: trackers.markedHeaders,
+    markedLightboxControls: trackers.markedLightboxControls,
+    enableEvents: true,
+    hidden: true,
+    contains: (el) => el === header,
+  });
+
+  const origMark = env.goofy.markSidebarHeader.bind(env.goofy);
+  env.goofy.markSidebarHeader = () => {
+    markCalls += 1;
+    return origMark();
+  };
+
+  const handle = env.goofy.observeSidebarHeader();
+  assert.equal(markCalls, 1);
+
+  // 500ms interval skips refreshes while document.hidden is true
+  env.location.href = "https://www.facebook.com/marketplace/";
+  env.runIntervals();
+  assert.equal(markCalls, 1);
+
+  // visibilitychange with document.hidden === false refreshes immediately
+  env.setHidden(false);
+  env.dispatchDocEvent("visibilitychange", {});
+  assert.equal(markCalls, 2);
+
+  // Clicks inside [role="main"] and [role="dialog"] schedule refresh bursts
+  env.dispatchDocClick({ closest: (sel) => (sel.includes('[role="main"]') ? {} : null) });
+  env.flushTimeouts();
+  assert.ok(markCalls > 2);
+
+  const afterMain = markCalls;
+  env.dispatchDocClick({ closest: (sel) => (sel.includes('[role="dialog"]') ? {} : null) });
+  env.flushTimeouts();
+  assert.ok(markCalls > afterMain);
+
+  // disconnect removes both click and visibilitychange listeners
+  handle.disconnect();
+  assert.equal(env.getDocListenerCount(), 0);
 });

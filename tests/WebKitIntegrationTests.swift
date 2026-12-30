@@ -330,11 +330,11 @@ enum WebKitIntegrationTests {
         trafficLights.closeButton.performClick(nil)
         expectTrue(spyDelegate.closeRequested, "vertical close button invokes windowShouldClose")
 
-        expectTrue(ViewController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: []), "single unmodified click accepted for drag")
-        expectTrue(!ViewController.shouldAcceptMouseDownForDrag(clickCount: 2, modifierFlags: []), "double click rejected for drag")
-        expectTrue(!ViewController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.command]), "command-click rejected for drag")
-        expectTrue(!ViewController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.control]), "control-click rejected for drag")
-        expectTrue(!ViewController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.option]), "option-click rejected for drag")
+        expectTrue(WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: []), "single unmodified click accepted for drag")
+        expectTrue(!WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 2, modifierFlags: []), "double click rejected for drag")
+        expectTrue(!WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.command]), "command-click rejected for drag")
+        expectTrue(!WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.control]), "control-click rejected for drag")
+        expectTrue(!WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.option]), "option-click rejected for drag")
 
         window.delegate = nil
         window.close()
@@ -587,23 +587,22 @@ enum WebKitIntegrationTests {
     }
 
     static func testPermissionDeniedAlertInfo() {
-        let cam = ViewController.permissionDeniedAlertInfo(for: [.video])
+        let cam = WebViewHelpers.permissionDeniedAlertInfo(for: [.video])
         expectEqual(cam.deviceName, "camera", "camera deviceName")
         expectEqual(cam.settingsPane, "Camera", "camera settingsPane")
         expectTrue(cam.urlString.hasSuffix("Privacy_Camera"), "camera settings URL")
-        expectEqual(WebViewHelpers.permissionDeniedAlertInfo(for: [.video]), cam, "ViewController forwards to WebViewHelpers")
 
-        let mic = ViewController.permissionDeniedAlertInfo(for: [.audio])
+        let mic = WebViewHelpers.permissionDeniedAlertInfo(for: [.audio])
         expectEqual(mic.deviceName, "microphone", "mic deviceName")
         expectEqual(mic.settingsPane, "Microphone", "mic settingsPane")
         expectTrue(mic.urlString.hasSuffix("Privacy_Microphone"), "mic settings URL")
 
-        let both = ViewController.permissionDeniedAlertInfo(for: [.video, .audio])
+        let both = WebViewHelpers.permissionDeniedAlertInfo(for: [.video, .audio])
         expectEqual(both.deviceName, "camera and microphone", "both deviceName")
         expectEqual(both.settingsPane, "Camera and Microphone", "both settingsPane wording")
         expectTrue(both.urlString.hasSuffix("Privacy_Camera"), "both settings URL")
 
-        let none = ViewController.permissionDeniedAlertInfo(for: [])
+        let none = WebViewHelpers.permissionDeniedAlertInfo(for: [])
         expectEqual(none.deviceName, "media device", "unknown deviceName")
         expectTrue(none.settingsPane == nil, "unknown settingsPane is nil")
     }
@@ -2347,6 +2346,188 @@ enum WebKitIntegrationTests {
         webView.navigationDelegate = nil
     }
 
+    static func testCreateWebViewPopupIsolationAndMessageFilter() {
+        final class FakeCallNavigationAction: WKNavigationAction {
+            private let targetURL: URL
+
+            init(url: URL) {
+                self.targetURL = url
+                super.init()
+            }
+
+            override var request: URLRequest {
+                URLRequest(url: targetURL)
+            }
+        }
+
+        final class FakeScriptMessage: WKScriptMessage {
+            private let fakeName: String
+            private let fakeBody: Any
+            private let fakeWebView: WKWebView
+
+            init(name: String, body: Any, webView: WKWebView) {
+                self.fakeName = name
+                self.fakeBody = body
+                self.fakeWebView = webView
+                super.init()
+            }
+
+            override var name: String { fakeName }
+            override var body: Any { fakeBody }
+            override var webView: WKWebView? { fakeWebView }
+        }
+
+        let mainWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        mainWindow.isReleasedWhenClosed = false
+        mainWindow.backgroundColor = .red
+        let vc = ViewController(nibName: nil, bundle: nil)
+
+        let parentUCC = WKUserContentController()
+        parentUCC.addUserScript(
+            WKUserScript(
+                source: "window.__PARENT_SCRIPT = true;",
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+        )
+        parentUCC.add(WeakScriptMessageHandler(vc), contentWorld: .defaultClient, name: "goofy")
+
+        let mainConfig = WKWebViewConfiguration()
+        mainConfig.websiteDataStore = .nonPersistent()
+        mainConfig.userContentController = parentUCC
+        let mainWebView = GoofyWebView(
+            frame: NSRect(x: 0, y: 0, width: 600, height: 400),
+            configuration: mainConfig
+        )
+        vc.webView = mainWebView
+        mainWindow.contentView = mainWebView
+
+        let popupConfig = WKWebViewConfiguration()
+        popupConfig.websiteDataStore = .nonPersistent()
+        popupConfig.userContentController = parentUCC
+        let action = FakeCallNavigationAction(
+            url: URL(string: "https://www.facebook.com/groupcall/ROOM:123")!)
+
+        let popupWebView = vc.webView(
+            mainWebView,
+            createWebViewWith: popupConfig,
+            for: action,
+            windowFeatures: WKWindowFeatures()
+        )
+        expectTrue(popupWebView != nil, "createWebViewWith returns popup webView for call URL")
+        if let popupWebView {
+            expectTrue(
+                popupWebView.configuration.userContentController !== parentUCC,
+                "call popup receives isolated WKUserContentController"
+            )
+            expectEqual(
+                popupWebView.configuration.userContentController.userScripts.count,
+                0,
+                "call popup has zero inherited user scripts"
+            )
+
+            // Cross-window script message from popup must be ignored by ViewController
+            let crossWindowMsg = FakeScriptMessage(
+                name: "goofy",
+                body: ["type": "theme", "backgroundColor": "rgb(0, 0, 0)"],
+                webView: popupWebView
+            )
+            vc.userContentController(parentUCC, didReceive: crossWindowMsg)
+            expectEqual(
+                mainWindow.backgroundColor,
+                .red,
+                "theme message from foreign WKWebView ignored"
+            )
+
+            // Cleanly close the CallWindowController window created by createWebViewWith
+            if let callWindow = NSApplication.shared.windows.first(where: {
+                $0.delegate is CallWindowController
+            }) {
+                callWindow.close()
+                _ = pumpUntil(timeout: 0.3) { callWindow.delegate == nil }
+            }
+        }
+
+        parentUCC.removeScriptMessageHandler(forName: "goofy", contentWorld: .defaultClient)
+        mainWindow.close()
+    }
+
+    static func testWindowsToRestorePriority() {
+        func makeWindow() -> NSWindow {
+            let w = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            w.isReleasedWhenClosed = false
+            return w
+        }
+
+        let mainWin = makeWindow()
+        let extraWin = makeWindow()
+        let loginController = SafariLoginController()
+        let loginWin = makeWindow()
+        loginWin.delegate = loginController
+
+        let callConfig = WKWebViewConfiguration()
+        callConfig.websiteDataStore = .nonPersistent()
+        let callController = CallWindowController(configuration: callConfig) { _ in }
+        let callWin = NSApplication.shared.windows.first {
+            ($0.delegate as AnyObject?) === callController
+        }
+        expectTrue(callWin != nil, "CallWindowController window exists for restore test")
+
+        if let callWin {
+            let withLogin = WebViewHelpers.windowsToRestore(
+                allWindows: [mainWin, callWin, loginWin],
+                mainWindow: mainWin
+            )
+            expectEqual(withLogin.count, 1, "login active restores only login window")
+            expectTrue(withLogin.first === loginWin, "login window prioritized over main and call")
+
+            let mainAndCall = WebViewHelpers.windowsToRestore(
+                allWindows: [callWin, mainWin, extraWin],
+                mainWindow: mainWin
+            )
+            expectEqual(mainAndCall.count, 2, "main and active call restored together")
+            expectTrue(mainAndCall.first === mainWin, "mainWindow restored first")
+            expectTrue(mainAndCall.last === callWin, "call window restored last so it ends up key")
+
+            let onlyCall = WebViewHelpers.windowsToRestore(
+                allWindows: [extraWin, callWin],
+                mainWindow: nil
+            )
+            expectEqual(onlyCall.count, 1, "nil mainWindow with call restores call window")
+            expectTrue(onlyCall.first === callWin, "active call window returned when mainWindow nil")
+
+            callController.closeCall()
+            let afterCallClosed = WebViewHelpers.windowsToRestore(
+                allWindows: [callWin, mainWin],
+                mainWindow: mainWin
+            )
+            expectEqual(afterCallClosed.count, 1, "closed call window excluded from restore")
+            expectTrue(afterCallClosed.first === mainWin, "only mainWindow restored after call closes")
+        }
+
+        let fallback = WebViewHelpers.windowsToRestore(
+            allWindows: [mainWin, extraWin],
+            mainWindow: nil
+        )
+        expectEqual(fallback.count, 2, "fallback returns allWindows when no login/call/main")
+
+        loginWin.delegate = nil
+        loginWin.close()
+        mainWin.close()
+        extraWin.close()
+    }
+
     static func main() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let repoPath = CommandLine.arguments.count > 1
@@ -2377,6 +2558,8 @@ enum WebKitIntegrationTests {
         testBackForwardHistoryAndMenuValidation()
         testFileDropNavigationCancelled()
         testComposerPasteEventWithContentScript(repoDir: repoURL)
+        testCreateWebViewPopupIsolationAndMessageFilter()
+        testWindowsToRestorePriority()
 
         print("WebKitIntegrationTests: \(passed) passed, \(failed) failed")
         exit(failed > 0 ? 1 : 0)

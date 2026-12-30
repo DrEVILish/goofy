@@ -348,10 +348,10 @@ window.__GOOFY = {
 
   getSurfaceBackgroundColor: function () {
     const candidates = [
-      document.querySelector('[role="navigation"] header'),
-      document.querySelector('[role="navigation"] [role="grid"]'),
-      document.querySelector('[role="navigation"]'),
-      document.querySelector('[role="main"]'),
+      this.findVisibleElement('[role="navigation"] header'),
+      this.findVisibleElement('[role="navigation"] [role="grid"]'),
+      this.findVisibleElement('[role="navigation"]'),
+      this.findVisibleElement('[role="main"]'),
       document.body,
       document.documentElement,
     ];
@@ -493,7 +493,27 @@ window.__GOOFY = {
     });
   },
 
+  getTrafficLightsBounds: function () {
+    const raw =
+      document.documentElement?.style?.getPropertyValue?.(
+        "--goofy-traffic-lights-inset",
+      ) ||
+      (typeof getComputedStyle === "function" && document.documentElement
+        ? getComputedStyle(document.documentElement)?.getPropertyValue?.(
+            "--goofy-traffic-lights-inset",
+          )
+        : "");
+    const parsed = parseFloat(raw);
+    const inset = Number.isFinite(parsed) && parsed > 0 ? parsed : 38;
+    return {
+      inset,
+      maxLeft: Math.max(0, inset - 2),
+      maxTop: Math.ceil(inset * (52 / 38)),
+    };
+  },
+
   markSidebarHeader: function () {
+    const { inset, maxLeft, maxTop } = this.getTrafficLightsBounds();
     const navs = this.getVisibleSidebarNavs();
     const targets = new Set();
 
@@ -567,7 +587,8 @@ window.__GOOFY = {
         if (el.closest?.('[role="grid"], [role="tablist"]')) return false;
         if (typeof el.getBoundingClientRect !== "function") return false;
         return (
-          el.getBoundingClientRect().top < 52 && this.getUnshiftedLeft(el) < 36
+          el.getBoundingClientRect().top < maxTop &&
+          this.getUnshiftedLeft(el) < maxLeft
         );
       });
 
@@ -666,7 +687,8 @@ window.__GOOFY = {
         if (!this.isElementVisible(el)) return false;
         if (typeof el.getBoundingClientRect !== "function") return false;
         return (
-          el.getBoundingClientRect().top < 52 && this.getUnshiftedLeft(el) < 38
+          el.getBoundingClientRect().top < maxTop &&
+          this.getUnshiftedLeft(el) < inset
         );
       });
 
@@ -770,13 +792,22 @@ window.__GOOFY = {
     };
 
     let clickHandler = null;
+    let visibilityHandler = null;
     if (typeof document.addEventListener === "function") {
       clickHandler = (event) => {
-        if (event?.target?.closest?.('[role="navigation"]')) {
+        if (
+          event?.target?.closest?.(
+            '[role="navigation"], [role="main"], [role="dialog"]',
+          )
+        ) {
           scheduleRefreshBurst();
         }
       };
       document.addEventListener("click", clickHandler, true);
+      visibilityHandler = () => {
+        if (!document.hidden) refresh();
+      };
+      document.addEventListener("visibilitychange", visibilityHandler, false);
     }
 
     const onHistoryChange = () => {
@@ -800,7 +831,8 @@ window.__GOOFY = {
       if (document.documentElement?.classList?.contains?.("goofy-fullscreen")) {
         return false;
       }
-      const isControlInZone = (el, maxLeft) => {
+      const { inset, maxLeft, maxTop } = this.getTrafficLightsBounds();
+      const isControlInZone = (el, limitLeft) => {
         if (
           !this.isElementVisible(el) ||
           typeof el.getBoundingClientRect !== "function"
@@ -808,43 +840,44 @@ window.__GOOFY = {
           return false;
         }
         const rect = el.getBoundingClientRect();
-        return rect.left < maxLeft && rect.top < 52;
+        return rect.left < limitLeft && rect.top < maxTop;
       };
       const navs = this.getVisibleSidebarNavs();
       for (const nav of navs) {
         const headings = this.queryAll(nav, 'h1, h2, [role="heading"]');
         for (const heading of headings) {
-          if (isControlInZone(heading, 36)) return true;
+          if (isControlInZone(heading, maxLeft)) return true;
         }
         const controls = this.queryAll(nav, this.TOP_LEFT_CONTROL_SELECTOR);
         for (const control of controls) {
           if (control.closest?.('[role="grid"], [role="tablist"]')) continue;
-          if (isControlInZone(control, 36)) return true;
+          if (isControlInZone(control, maxLeft)) return true;
         }
       }
       if (navs.length === 0) {
         for (const main of this.getVisibleTopLeftMains()) {
           const headings = this.queryAll(main, 'h1, h2, [role="heading"]');
           for (const heading of headings) {
-            if (isControlInZone(heading, 36)) return true;
+            if (isControlInZone(heading, maxLeft)) return true;
           }
           const controls = this.queryAll(main, this.TOP_LEFT_CONTROL_SELECTOR);
           for (const control of controls) {
             if (control.closest?.('[role="grid"], [role="tablist"]')) continue;
-            if (isControlInZone(control, 36)) return true;
+            if (isControlInZone(control, maxLeft)) return true;
           }
         }
       }
       for (const dialog of this.getVisibleTopLeftDialogs()) {
         const controls = this.queryAll(dialog, this.TOP_LEFT_CONTROL_SELECTOR);
         for (const control of controls) {
-          if (isControlInZone(control, 38)) return true;
+          if (isControlInZone(control, inset)) return true;
         }
       }
       return false;
     };
 
     const healthTimer = setInterval(() => {
+      if (document.hidden) return;
       const currentHref = window.location?.href || "";
       const currentHasNav = this.getVisibleSidebarNavs().length > 0;
       const markedStale = lastMarked.some(
@@ -880,6 +913,16 @@ window.__GOOFY = {
           typeof document.removeEventListener === "function"
         ) {
           document.removeEventListener("click", clickHandler, true);
+        }
+        if (
+          visibilityHandler &&
+          typeof document.removeEventListener === "function"
+        ) {
+          document.removeEventListener(
+            "visibilitychange",
+            visibilityHandler,
+            false,
+          );
         }
         if (typeof window.removeEventListener === "function") {
           window.removeEventListener("popstate", onHistoryChange, false);
@@ -1294,9 +1337,10 @@ window.__GOOFY = {
       return;
     }
 
-    const link = Array.from(document.querySelectorAll("a[href]")).find(
+    const links = Array.from(document.querySelectorAll("a[href]")).filter(
       (a) => a.getAttribute("href") === threadKey,
     );
+    const link = links.find((a) => this.isElementVisible(a)) || links[0];
     if (link) {
       link.click();
     } else {
@@ -1305,7 +1349,9 @@ window.__GOOFY = {
   },
 
   newMessage: function () {
-    const link = document.querySelector('a[href="/messages/new/"]');
+    const link =
+      this.findVisibleElement('a[href="/messages/new/"]') ||
+      document.querySelector('a[href="/messages/new/"]');
     if (link) {
       link.click();
     } else {
@@ -1314,7 +1360,7 @@ window.__GOOFY = {
   },
 
   focusSearch: function () {
-    const input = document.querySelector(
+    const input = this.findVisibleElement(
       '[role="navigation"] input[type="search"]',
     );
     if (input) {
