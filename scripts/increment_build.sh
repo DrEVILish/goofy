@@ -1,16 +1,29 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 # Get the project directory (parent of scripts directory)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECT_FILE="$PROJECT_DIR/goofy.xcodeproj/project.pbxproj"
 
+if [[ ! -f "$PROJECT_FILE" ]]; then
+    echo "Error: project file not found: $PROJECT_FILE" >&2
+    exit 1
+fi
+
 # Get current build number from project
-CURRENT_BUILD=$(grep -m1 'CURRENT_PROJECT_VERSION = ' "$PROJECT_FILE" | sed 's/.*= //' | sed 's/;.*//')
+CURRENT_BUILD=$(grep -m1 'CURRENT_PROJECT_VERSION = ' "$PROJECT_FILE" | sed 's/.*= //' | sed 's/;.*//' || true)
+if [[ ! "$CURRENT_BUILD" =~ ^[0-9]+$ ]]; then
+    echo "Error: CURRENT_PROJECT_VERSION must be numeric, got '${CURRENT_BUILD}'" >&2
+    exit 1
+fi
 
 # Get current marketing version base (e.g., "4.0" or "4.0.139")
-CURRENT_MARKETING=$(grep -m1 'MARKETING_VERSION = ' "$PROJECT_FILE" | sed 's/.*= //' | sed 's/;.*//')
+CURRENT_MARKETING=$(grep -m1 'MARKETING_VERSION = ' "$PROJECT_FILE" | sed 's/.*= //' | sed 's/;.*//' || true)
+if [[ -z "$CURRENT_MARKETING" ]]; then
+    echo "Error: MARKETING_VERSION is empty or missing in $PROJECT_FILE" >&2
+    exit 1
+fi
 
 # Extract the major.minor part (first two components only)
 MARKETING_BASE=$(echo "$CURRENT_MARKETING" | cut -d. -f1,2)

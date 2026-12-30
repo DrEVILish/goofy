@@ -1,5 +1,6 @@
 .DS_Store
 xcschememanagement.plist
 UserInterfaceState.xcuserstate
+xcuserdata/
 build/
 .claude/settings.local.json
