@@ -9,6 +9,7 @@ import AppUpdater
 import Cocoa
 import Combine
 import os
+import ServiceManagement
 internal import Version
 
 @main
@@ -95,6 +96,38 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    @IBAction func toggleLaunchAtLogin(_ sender: Any?) {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+                if SMAppService.mainApp.status == .requiresApproval {
+                    let alert = NSAlert()
+                    alert.messageText = "Approval Required"
+                    alert.informativeText =
+                        "Goofy needs approval in System Settings > General > Login Items to launch at login."
+                    alert.alertStyle = .informational
+                    alert.addButton(withTitle: "Open Login Items")
+                    alert.addButton(withTitle: "OK")
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        SMAppService.openSystemSettingsLoginItems()
+                    }
+                }
+            }
+        } catch {
+            WebViewHelpers.logger.error(
+                "Failed to update Launch at Login: \(error.localizedDescription, privacy: .public)"
+            )
+            let alert = NSAlert()
+            alert.messageText = "Could Not Update Launch at Login"
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
+    }
+
     @IBAction func openGitHub(_ sender: Any?) {
         if let url = URL(string: "https://github.com/DrEVILish/goofy") {
             NSWorkspace.shared.open(url)
@@ -137,4 +170,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
     }
 
+}
+
+// MARK: - NSMenuItemValidation
+
+extension AppDelegate: NSMenuItemValidation {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleLaunchAtLogin(_:)) {
+            switch SMAppService.mainApp.status {
+            case .enabled:
+                menuItem.state = .on
+            case .requiresApproval:
+                menuItem.state = .mixed
+            default:
+                menuItem.state = .off
+            }
+            return true
+        }
+        return true
+    }
 }

@@ -1869,6 +1869,376 @@ enum WebKitIntegrationTests {
         ucc.removeScriptMessageHandler(forName: "goofy", contentWorld: .defaultClient)
     }
 
+    static func testBackForwardHistoryAndMenuValidation() {
+        let vc = ViewController(nibName: nil, bundle: nil)
+        let backItem = NSMenuItem(
+            title: "Back",
+            action: #selector(ViewController.goBack(_:)),
+            keyEquivalent: "["
+        )
+        let forwardItem = NSMenuItem(
+            title: "Forward",
+            action: #selector(ViewController.goForward(_:)),
+            keyEquivalent: "]"
+        )
+        let reloadItem = NSMenuItem(
+            title: "Reload Page",
+            action: #selector(ViewController.reloadPage(_:)),
+            keyEquivalent: "r"
+        )
+
+        expectTrue(!vc.validateMenuItem(backItem), "goBack disabled when webView is nil")
+        expectTrue(!vc.validateMenuItem(forwardItem), "goForward disabled when webView is nil")
+        expectTrue(vc.validateMenuItem(reloadItem), "other menu items remain enabled when webView is nil")
+        vc.goBack(nil)
+        vc.goForward(nil)
+
+        final class HistoryTestSchemeHandler: NSObject, WKURLSchemeHandler {
+            func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+                guard let url = urlSchemeTask.request.url else { return }
+                let data = Data("<!doctype html><html><body>Messenger</body></html>".utf8)
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "text/html; charset=utf-8"]
+                )!
+                urlSchemeTask.didReceive(response)
+                urlSchemeTask.didReceive(data)
+                urlSchemeTask.didFinish()
+            }
+
+            func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {}
+        }
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let schemeHandler = HistoryTestSchemeHandler()
+        config.setURLSchemeHandler(schemeHandler, forURLScheme: "goofy-test")
+        let webView = GoofyWebView(
+            frame: NSRect(x: 0, y: 0, width: 800, height: 600),
+            configuration: config
+        )
+        let navWaiter = NavWaiter()
+        webView.navigationDelegate = navWaiter
+        vc.webView = webView
+
+        webView.load(URLRequest(url: URL(string: "goofy-test://www.facebook.com/messages/")!))
+        expectTrue(pumpUntil(timeout: 10.0) { navWaiter.finished }, "back/forward page loaded")
+        expectTrue(navWaiter.failedError == nil, "back/forward page loaded without error")
+
+        expectTrue(!webView.canGoBack, "initial canGoBack is false")
+        expectTrue(!webView.canGoForward, "initial canGoForward is false")
+        expectTrue(!vc.validateMenuItem(backItem), "initial goBack menu item disabled")
+        expectTrue(!vc.validateMenuItem(forwardItem), "initial goForward menu item disabled")
+        expectTrue(vc.validateMenuItem(reloadItem), "initial reload menu item enabled")
+
+        let (_, pushErr) = evalJS(
+            webView,
+            "history.pushState({ thread: '1' }, '', '/messages/t/12345');"
+        )
+        expectTrue(pushErr == nil, "history.pushState succeeded")
+        expectTrue(pumpUntil(timeout: 5.0) { webView.canGoBack }, "pushState enables canGoBack")
+        expectTrue(webView.canGoBack, "canGoBack true after pushState")
+        expectTrue(!webView.canGoForward, "canGoForward false after pushState")
+
+        let (pushedPath, pushedPathErr) = evalJS(webView, "window.location.pathname")
+        expectTrue(pushedPathErr == nil, "read pushed pathname")
+        expectEqual(pushedPath as? String, "/messages/t/12345", "pathname updated by pushState")
+        expectTrue(vc.validateMenuItem(backItem), "goBack menu item enabled after pushState")
+        expectTrue(!vc.validateMenuItem(forwardItem), "goForward menu item disabled after pushState")
+        expectTrue(vc.validateMenuItem(reloadItem), "reload menu item enabled after pushState")
+
+        vc.goBack(nil)
+        expectTrue(
+            pumpUntil(timeout: 5.0) { webView.canGoForward && !webView.canGoBack },
+            "goBack updates history flags"
+        )
+        let (backPath, backPathErr) = evalJS(webView, "window.location.pathname")
+        expectTrue(backPathErr == nil, "read pathname after goBack")
+        expectEqual(backPath as? String, "/messages/", "goBack returned to prior path")
+        expectTrue(!vc.validateMenuItem(backItem), "goBack menu item disabled at start of history")
+        expectTrue(vc.validateMenuItem(forwardItem), "goForward menu item enabled after goBack")
+        expectTrue(vc.validateMenuItem(reloadItem), "reload menu item enabled after goBack")
+
+        vc.goForward(nil)
+        expectTrue(
+            pumpUntil(timeout: 5.0) { webView.canGoBack && !webView.canGoForward },
+            "goForward updates history flags"
+        )
+        let (forwardPath, forwardPathErr) = evalJS(webView, "window.location.pathname")
+        expectTrue(forwardPathErr == nil, "read pathname after goForward")
+        expectEqual(forwardPath as? String, "/messages/t/12345", "goForward restored pushed path")
+        expectTrue(vc.validateMenuItem(backItem), "goBack menu item enabled after goForward")
+        expectTrue(!vc.validateMenuItem(forwardItem), "goForward menu item disabled at end of history")
+        expectTrue(vc.validateMenuItem(reloadItem), "reload menu item enabled after goForward")
+
+        webView.navigationDelegate = nil
+    }
+
+    static func testFileDropNavigationCancelled() {
+        final class FileDropPolicyDelegate: NSObject, WKNavigationDelegate {
+            var decisions: [(url: URL, decision: GoofyPolicy.MainNavigationDecision)] = []
+            var finishedNavigations = 0
+
+            func webView(
+                _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+            ) {
+                guard let url = navigationAction.request.url else {
+                    decisionHandler(.allow)
+                    return
+                }
+                let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+                let decision = GoofyPolicy.mainNavigationDecision(
+                    url: url,
+                    isMainFrame: isMainFrame,
+                    shouldPerformDownload: navigationAction.shouldPerformDownload,
+                    isAuthenticated: true
+                )
+                decisions.append((url: url, decision: decision))
+                switch decision {
+                case .allow:
+                    decisionHandler(.allow)
+                case .download:
+                    decisionHandler(.download)
+                case .openExternally, .requireLogin, .cancel:
+                    decisionHandler(.cancel)
+                }
+            }
+
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                finishedNavigations += 1
+            }
+        }
+
+        let tempFileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("goofy-drop-test-\(UUID().uuidString).html")
+        defer { try? FileManager.default.removeItem(at: tempFileURL) }
+
+        do {
+            try "<!doctype html><html><body>Hijacked</body></html>"
+                .write(to: tempFileURL, atomically: true, encoding: .utf8)
+        } catch {
+            failed += 1
+            print("FAIL could not write temp file for drop test: \(error)")
+            return
+        }
+
+        expectEqual(
+            GoofyPolicy.mainNavigationDecision(
+                url: tempFileURL,
+                isMainFrame: true,
+                shouldPerformDownload: false,
+                isAuthenticated: true
+            ),
+            .cancel,
+            "file:// drop cancelled when authenticated"
+        )
+        expectEqual(
+            GoofyPolicy.mainNavigationDecision(
+                url: tempFileURL,
+                isMainFrame: true,
+                shouldPerformDownload: false,
+                isAuthenticated: false
+            ),
+            .cancel,
+            "file:// drop cancelled when unauthenticated"
+        )
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(
+            frame: NSRect(x: 0, y: 0, width: 800, height: 600),
+            configuration: config
+        )
+        let navWaiter = NavWaiter()
+        webView.navigationDelegate = navWaiter
+        webView.loadHTMLString(
+            "<!doctype html><html><body><div id=\"messenger-root\">Messenger</div></body></html>",
+            baseURL: URL(string: "https://www.facebook.com/messages/")!
+        )
+        expectTrue(pumpUntil(timeout: 10.0) { navWaiter.finished }, "drop test base page loaded")
+        expectTrue(navWaiter.failedError == nil, "drop test base page loaded without error")
+
+        let policyDelegate = FileDropPolicyDelegate()
+        webView.navigationDelegate = policyDelegate
+        webView.load(URLRequest(url: tempFileURL))
+
+        expectTrue(
+            pumpUntil(timeout: 5.0) { policyDelegate.decisions.contains { $0.url.isFileURL } },
+            "policy delegate intercepted file:// navigation"
+        )
+        let fileDecision = policyDelegate.decisions.first { $0.url.isFileURL }?.decision
+        expectEqual(fileDecision, .cancel, "WKNavigationDelegate cancels file:// drop navigation")
+
+        _ = pumpUntil(timeout: 0.2) { false }
+        expectEqual(policyDelegate.finishedNavigations, 0, "cancelled file:// navigation did not finish")
+
+        let (currentHref, hrefErr) = evalJS(webView, "window.location.href")
+        let (rootText, rootErr) = evalJS(
+            webView,
+            "document.getElementById('messenger-root')?.textContent"
+        )
+        expectTrue(hrefErr == nil && rootErr == nil, "drop test DOM inspection succeeded")
+        expectEqual(
+            currentHref as? String,
+            "https://www.facebook.com/messages/",
+            "cancelled file:// drop keeps Messenger URL"
+        )
+        expectEqual(rootText as? String, "Messenger", "cancelled file:// drop keeps Messenger DOM")
+
+        webView.navigationDelegate = nil
+    }
+
+    static func testComposerPasteEventWithContentScript(repoDir: URL) {
+        let jsURL = repoDir.appendingPathComponent("goofy/content.js")
+        guard let jsContent = try? String(contentsOf: jsURL, encoding: .utf8) else {
+            failed += 1
+            print("FAIL could not read content.js from \(repoDir.path)")
+            return
+        }
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+
+        let capture = CaptureHandler()
+        let ucc = WKUserContentController()
+        ucc.add(WeakScriptMessageHandler(capture), contentWorld: .defaultClient, name: "goofy")
+        ucc.addUserScript(
+            WKUserScript(
+                source: jsContent,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+        )
+        configuration.userContentController = ucc
+
+        let webView = WKWebView(
+            frame: NSRect(x: 0, y: 0, width: 800, height: 600),
+            configuration: configuration
+        )
+        let navWaiter = NavWaiter()
+        webView.navigationDelegate = navWaiter
+
+        let html = """
+            <!doctype html>
+            <html>
+            <body>
+              <div role="navigation"></div>
+              <div role="main">
+                <div id="composer" contenteditable="true" role="textbox"></div>
+              </div>
+            </body>
+            </html>
+            """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://www.facebook.com/messages/")!)
+        expectTrue(pumpUntil(timeout: 10.0) { navWaiter.finished }, "paste test page loaded")
+        expectTrue(navWaiter.failedError == nil, "paste test page loaded without error")
+
+        let (goofyLoaded, goofyErr) = evalJS(
+            webView,
+            "return Boolean(window.__GOOFY);",
+            in: .defaultClient
+        )
+        expectTrue(goofyErr == nil, "checked window.__GOOFY in defaultClient")
+        expectEqual(goofyLoaded as? Bool, true, "content.js loaded in defaultClient")
+
+        let (pasteResult, pasteErr) = evalJS(
+            webView,
+            """
+            (() => {
+              const composer = document.getElementById('composer');
+              composer.focus();
+              composer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 20, clientY: 20 }));
+              composer.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 30, clientY: 20 }));
+              composer.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: 30, clientY: 20 }));
+
+              let composerPasteCount = 0;
+              let documentPasteCount = 0;
+              let pastedText = null;
+              let pastedFileName = null;
+              let pastedFileType = null;
+              const defaultPreventedFlags = [];
+
+              composer.addEventListener('paste', (event) => {
+                composerPasteCount += 1;
+                defaultPreventedFlags.push(event.defaultPrevented);
+                const text = event.clipboardData?.getData('text/plain');
+                if (text) {
+                  pastedText = text;
+                  composer.textContent = text;
+                }
+                const file = event.clipboardData?.files?.[0];
+                if (file) {
+                  pastedFileName = file.name;
+                  pastedFileType = file.type;
+                }
+              });
+
+              document.addEventListener('paste', () => {
+                documentPasteCount += 1;
+              });
+
+              const textDT = new DataTransfer();
+              textDT.setData('text/plain', 'Hello composer');
+              const textEvent = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: textDT,
+              });
+              const textDispatched = composer.dispatchEvent(textEvent);
+
+              const fileDT = new DataTransfer();
+              fileDT.items.add(new File(['img'], 'clip.png', { type: 'image/png' }));
+              const fileEvent = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: fileDT,
+              });
+              const fileDispatched = composer.dispatchEvent(fileEvent);
+
+              return {
+                textDispatched,
+                fileDispatched,
+                textDefaultPrevented: textEvent.defaultPrevented,
+                fileDefaultPrevented: fileEvent.defaultPrevented,
+                defaultPreventedFlags,
+                composerPasteCount,
+                documentPasteCount,
+                pastedText,
+                composerContent: composer.textContent,
+                pastedFileName,
+                pastedFileType,
+                stillFocused: document.activeElement === composer,
+              };
+            })();
+            """
+        )
+        expectTrue(pasteErr == nil, "composer paste dispatch succeeded")
+        let pasteDict = pasteResult as? [String: Any]
+        expectEqual(pasteDict?["textDispatched"] as? Bool, true, "text paste event dispatched")
+        expectEqual(pasteDict?["fileDispatched"] as? Bool, true, "file paste event dispatched")
+        expectEqual(pasteDict?["textDefaultPrevented"] as? Bool, false, "text paste not defaultPrevented")
+        expectEqual(pasteDict?["fileDefaultPrevented"] as? Bool, false, "file paste not defaultPrevented")
+        expectEqual(pasteDict?["defaultPreventedFlags"] as? [Bool], [false, false], "listener saw uncancelled paste events")
+        expectEqual(pasteDict?["composerPasteCount"] as? Int, 2, "composer received both paste events")
+        expectEqual(pasteDict?["documentPasteCount"] as? Int, 2, "document received both bubbled paste events")
+        expectEqual(pasteDict?["pastedText"] as? String, "Hello composer", "pasted text delivered intact")
+        expectEqual(pasteDict?["composerContent"] as? String, "Hello composer", "composer updated with pasted text")
+        expectEqual(pasteDict?["pastedFileName"] as? String, "clip.png", "pasted file name delivered intact")
+        expectEqual(pasteDict?["pastedFileType"] as? String, "image/png", "pasted file type delivered intact")
+        expectEqual(pasteDict?["stillFocused"] as? Bool, true, "composer retained focus after interaction and paste")
+
+        _ = pumpUntil(timeout: 0.2) { false }
+        let dragMessages = capture.messages.filter { $0["type"] as? String == "startWindowDrag" }
+        expectEqual(dragMessages.count, 0, "composer interaction emitted zero startWindowDrag messages")
+
+        ucc.removeScriptMessageHandler(forName: "goofy", contentWorld: .defaultClient)
+        webView.navigationDelegate = nil
+    }
+
     static func main() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let repoPath = CommandLine.arguments.count > 1
@@ -1894,6 +2264,9 @@ enum WebKitIntegrationTests {
         testCallWindowControllerDefersReload()
         testWebViewEndToEnd(repoDir: repoURL)
         testLightboxAndNarrowLayoutGeometry(repoDir: repoURL)
+        testBackForwardHistoryAndMenuValidation()
+        testFileDropNavigationCancelled()
+        testComposerPasteEventWithContentScript(repoDir: repoURL)
 
         print("WebKitIntegrationTests: \(passed) passed, \(failed) failed")
         exit(failed > 0 ? 1 : 0)

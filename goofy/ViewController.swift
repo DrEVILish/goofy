@@ -13,7 +13,7 @@ import WebKit
 
 class ViewController: NSViewController {
 
-    private var webView: GoofyWebView!
+    var webView: GoofyWebView!
     private let chromeController = WindowChromeController()
     private var reloadController: ReloadController?
     private let messageHandlerName = "goofy"
@@ -236,6 +236,20 @@ class ViewController: NSViewController {
 
     @IBAction func resetZoom(_ sender: Any?) {
         zoomLevel = 1.0
+    }
+
+    // MARK: - Navigation Actions (CMD+[, CMD+])
+
+    @IBAction func goBack(_ sender: Any?) {
+        if let webView = webView, webView.canGoBack {
+            webView.goBack()
+        }
+    }
+
+    @IBAction func goForward(_ sender: Any?) {
+        if let webView = webView, webView.canGoForward {
+            webView.goForward()
+        }
     }
 
     // MARK: - Reload Action (CMD+R)
@@ -580,10 +594,12 @@ extension ViewController: WKUIDelegate {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseDirectories = parameters.allowsDirectories
-        if panel.runModal() == .OK {
-            completionHandler(panel.urls)
+        if let window = view.window {
+            panel.beginSheetModal(for: window) { response in
+                completionHandler(response == .OK ? panel.urls : nil)
+            }
         } else {
-            completionHandler(nil)
+            completionHandler(panel.runModal() == .OK ? panel.urls : nil)
         }
     }
 
@@ -741,6 +757,12 @@ extension ViewController: NSMenuItemValidation {
         if menuItem.action == #selector(toggleNotificationsWhenActive(_:)) {
             menuItem.state = showNotificationsWhenActive ? .on : .off
             return true
+        }
+        if menuItem.action == #selector(goBack(_:)) {
+            return webView?.canGoBack ?? false
+        }
+        if menuItem.action == #selector(goForward(_:)) {
+            return webView?.canGoForward ?? false
         }
         return true
     }

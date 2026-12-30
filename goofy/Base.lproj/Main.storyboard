@@ -27,6 +27,12 @@
                                                 <action selector="checkForUpdates:" target="Voe-Tx-rLC" id="aUp-7k-Nz3"/>
                                             </connections>
                                         </menuItem>
+                                        <menuItem title="Launch at Login" id="goofy-launch-at-login">
+                                            <modifierMask key="keyEquivalentModifierMask"/>
+                                            <connections>
+                                                <action selector="toggleLaunchAtLogin:" target="Voe-Tx-rLC" id="goofy-launch-at-login-action"/>
+                                            </connections>
+                                        </menuItem>
                                         <menuItem isSeparatorItem="YES" id="VOq-y0-SEH"/>
                                         <menuItem title="Hide Goofy" keyEquivalent="h" id="Olw-nP-bQN">
                                             <connections>
@@ -139,6 +145,17 @@
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <menu key="submenu" title="View" id="HyV-fh-RgO">
                                     <items>
+                                        <menuItem title="Back" keyEquivalent="[" id="view-go-back">
+                                            <connections>
+                                                <action selector="goBack:" target="Ady-hI-5gd" id="view-go-back-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Forward" keyEquivalent="]" id="view-go-forward">
+                                            <connections>
+                                                <action selector="goForward:" target="Ady-hI-5gd" id="view-go-forward-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem isSeparatorItem="YES" id="view-nav-sep"/>
                                         <menuItem title="Reload Page" keyEquivalent="r" id="RqV-3g-65K">
                                             <connections>
                                                 <action selector="reloadPage:" target="Ady-hI-5gd" id="S4d-8q-xBf"/>
