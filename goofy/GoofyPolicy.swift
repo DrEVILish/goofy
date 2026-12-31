@@ -331,13 +331,33 @@ enum GoofyPolicy {
     }
 
     nonisolated static let resignActiveReloadGraceDelay: TimeInterval = 60.0
+    nonisolated static let memoryPressureRecycleCooldown: TimeInterval = 30 * 60
 
     nonisolated static func shouldCheckUnsentDraftBeforeReload(reason: String) -> Bool {
-        reason == "timer" || reason == "deferred-background"
+        reason == "timer" || reason == "deferred-background" || reason == "memory-pressure"
     }
 
     nonisolated static func shouldRecycleWebViewOnReload(reason: String) -> Bool {
-        reason == "timer" || reason == "deferred-background"
+        reason == "timer" || reason == "deferred-background" || reason == "memory-pressure"
+    }
+
+    nonisolated static func shouldRecycleOnMemoryPressure(
+        isAppActive: Bool,
+        isInActiveCall: Bool,
+        isLoginActive: Bool,
+        secondsSinceLastRecycle: TimeInterval?
+    ) -> Bool {
+        guard !isAppActive && !isInActiveCall && !isLoginActive else {
+            return false
+        }
+        if let elapsed = secondsSinceLastRecycle, elapsed < memoryPressureRecycleCooldown {
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func shouldSuspendMediaPlaybackOnHide(isInActiveCall: Bool) -> Bool {
+        !isInActiveCall
     }
 
     nonisolated struct SemanticVersion: Equatable, Comparable, Sendable {

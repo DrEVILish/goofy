@@ -1217,11 +1217,55 @@ enum GoofyPolicyTests {
         // shouldRecycleWebViewOnReload
         expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "timer"), true, "timer recycles WKWebView")
         expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "deferred-background"), true, "deferred-background recycles WKWebView")
+        expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "memory-pressure"), true, "memory-pressure recycles WKWebView")
+        expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: "memory-pressure"), true, "memory-pressure checks unsent draft")
         expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "manual"), false, "manual reload stays in place")
         expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "wake"), false, "wake reload stays in place")
         expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "network-restored"), false, "network-restored stays in place")
         expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "retry-0"), false, "retry stays in place")
         expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "process-terminated-0"), false, "process recovery stays in place")
+
+        // shouldRecycleOnMemoryPressure
+        expectEqual(
+            GoofyPolicy.shouldRecycleOnMemoryPressure(
+                isAppActive: false, isInActiveCall: false, isLoginActive: false, secondsSinceLastRecycle: nil),
+            true,
+            "inactive idle app with no prior recycle recycles on memory pressure"
+        )
+        expectEqual(
+            GoofyPolicy.shouldRecycleOnMemoryPressure(
+                isAppActive: false, isInActiveCall: false, isLoginActive: false, secondsSinceLastRecycle: 1799),
+            false,
+            "memory pressure recycle respects 30-minute cooldown"
+        )
+        expectEqual(
+            GoofyPolicy.shouldRecycleOnMemoryPressure(
+                isAppActive: false, isInActiveCall: false, isLoginActive: false, secondsSinceLastRecycle: 1800),
+            true,
+            "memory pressure recycle allowed once 30-minute cooldown elapses"
+        )
+        expectEqual(
+            GoofyPolicy.shouldRecycleOnMemoryPressure(
+                isAppActive: true, isInActiveCall: false, isLoginActive: false, secondsSinceLastRecycle: nil),
+            false,
+            "active app does not recycle on memory pressure"
+        )
+        expectEqual(
+            GoofyPolicy.shouldRecycleOnMemoryPressure(
+                isAppActive: false, isInActiveCall: true, isLoginActive: false, secondsSinceLastRecycle: nil),
+            false,
+            "active call does not recycle on memory pressure"
+        )
+        expectEqual(
+            GoofyPolicy.shouldRecycleOnMemoryPressure(
+                isAppActive: false, isInActiveCall: false, isLoginActive: true, secondsSinceLastRecycle: nil),
+            false,
+            "active login does not recycle on memory pressure"
+        )
+
+        // shouldSuspendMediaPlaybackOnHide
+        expectEqual(GoofyPolicy.shouldSuspendMediaPlaybackOnHide(isInActiveCall: false), true, "hiding window suspends idle media playback")
+        expectEqual(GoofyPolicy.shouldSuspendMediaPlaybackOnHide(isInActiveCall: true), false, "hiding window keeps active call media running")
 
         // parseSemanticVersion & SemanticVersion ordering
         expectEqual(

@@ -81,6 +81,8 @@ class ViewController: NSViewController {
     private var callWindowControllers: [CallWindowController] = []
     private(set) var pendingThreadKey: String?
     private var threadNavigationGeneration: UInt64 = 0
+    private(set) var isMediaPlaybackSuspended = false
+    nonisolated(unsafe) private var urlObservation: NSKeyValueObservation?
 
     private var isInActiveCall: Bool {
         webView.cameraCaptureState != .none
@@ -110,6 +112,7 @@ class ViewController: NSViewController {
     }
 
     deinit {
+        urlObservation?.invalidate()
         reloadController?.stop()
         chromeController.stop()
         webView?.configuration.userContentController.removeScriptMessageHandler(
@@ -120,11 +123,74 @@ class ViewController: NSViewController {
 
     private static let defaultMessengerURL = URL(string: "https://www.facebook.com/messages/")!
 
+    private static let cachedStyleCSS: String? = {
+        guard let url = Bundle.main.url(forResource: "style", withExtension: "css") else {
+            return nil
+        }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }()
+
+    private static let cachedContentJS: String? = {
+        guard let url = Bundle.main.url(forResource: "content", withExtension: "js") else {
+            return nil
+        }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }()
+
     private func setupWebView() {
+        chromeController.onWindowShown = { [weak self] in
+            self?.handleWindowShown()
+        }
         webView = makeWebView(isFullScreen: false)
+        attachURLObserver(to: webView)
         chromeController.install(in: view, webView: webView) { [weak self] in
             self?.zoomLevel ?? 1.0
         }
+    }
+
+    private func attachURLObserver(to targetWebView: GoofyWebView) {
+        urlObservation?.invalidate()
+        urlObservation = targetWebView.observe(\.url, options: [.old, .new]) {
+            [weak self] observedWebView, change in
+            guard change.oldValue != change.newValue else { return }
+            DispatchQueue.main.async { [weak self, weak observedWebView] in
+                guard let self, let observedWebView, self.webView === observedWebView else {
+                    return
+                }
+                self.notifyWebViewLayoutChange()
+            }
+        }
+    }
+
+    func notifyWebViewLayoutChange() {
+        webView?.evaluateJavaScript(
+            "window.__GOOFY?.notifyLayoutChange?.();",
+            in: nil,
+            in: .defaultClient
+        ) { _ in }
+    }
+
+    func trimWebKitMemoryCache() {
+        // Trim RAM-only WebKit memory cache without touching cookies, E2EE IndexedDB, or disk cache
+        WKWebsiteDataStore.default().removeData(
+            ofTypes: [WKWebsiteDataTypeMemoryCache],
+            modifiedSince: .distantPast
+        ) {}
+    }
+
+    func handleWindowHidden() {
+        if let webView, GoofyPolicy.shouldSuspendMediaPlaybackOnHide(isInActiveCall: isInActiveCall)
+        {
+            isMediaPlaybackSuspended = true
+            webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        }
+        trimWebKitMemoryCache()
+    }
+
+    func handleWindowShown() {
+        guard isMediaPlaybackSuspended else { return }
+        isMediaPlaybackSuspended = false
+        webView?.setAllMediaPlaybackSuspended(false, completionHandler: nil)
     }
 
     private func makeWebView(isFullScreen: Bool) -> GoofyWebView {
@@ -132,7 +198,10 @@ class ViewController: NSViewController {
         if WebViewHelpers.isDeveloperExtrasEnabled {
             configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
         }
-        configuration.mediaTypesRequiringUserActionForPlayback = []
+        // Keep Safari's default user-gesture requirement on the main window so Messenger's
+        // startup WebAudio probe cannot open a 375 Hz silent CoreAudio stream or hold
+        // PreventUserIdleSystemSleep. Call popups opt out per-window in createWebViewWith.
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
 
         let userContentController = WKUserContentController()
 
@@ -141,9 +210,7 @@ class ViewController: NSViewController {
             WeakScriptMessageHandler(self), contentWorld: .defaultClient, name: messageHandlerName)
 
         // Inject style.css at document start (before page renders)
-        if let cssURL = Bundle.main.url(forResource: "style", withExtension: "css"),
-            let cssContent = try? String(contentsOf: cssURL, encoding: .utf8)
-        {
+        if let cssContent = Self.cachedStyleCSS {
             let escapedCSS = cssContent
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "`", with: "\\`")
@@ -175,9 +242,7 @@ class ViewController: NSViewController {
         }
 
         // Inject content.js at document end
-        if let scriptURL = Bundle.main.url(forResource: "content", withExtension: "js"),
-            let scriptContent = try? String(contentsOf: scriptURL, encoding: .utf8)
-        {
+        if let scriptContent = Self.cachedContentJS {
             let userScript = WKUserScript(
                 source: scriptContent,
                 injectionTime: .atDocumentEnd,
@@ -203,6 +268,8 @@ class ViewController: NSViewController {
     }
 
     private func tearDownWebView(_ oldWebView: GoofyWebView) {
+        urlObservation?.invalidate()
+        urlObservation = nil
         oldWebView.navigationDelegate = nil
         oldWebView.uiDelegate = nil
         oldWebView.stopLoading()
@@ -217,19 +284,17 @@ class ViewController: NSViewController {
         if let oldWebView = webView {
             tearDownWebView(oldWebView)
         }
+        isMediaPlaybackSuspended = false
         let newWebView = makeWebView(isFullScreen: isFullScreen)
         webView = newWebView
+        attachURLObserver(to: newWebView)
         chromeController.install(in: view, webView: newWebView) { [weak self] in
             self?.zoomLevel ?? 1.0
         }
         chromeController.applyLayoutToWebView(isFullScreen: isFullScreen)
 
         if clearMemoryCache {
-            // Trim RAM-only WebKit memory cache without touching cookies, E2EE IndexedDB, or disk cache
-            WKWebsiteDataStore.default().removeData(
-                ofTypes: [WKWebsiteDataTypeMemoryCache],
-                modifiedSince: .distantPast
-            ) {}
+            trimWebKitMemoryCache()
         }
 
         WebViewHelpers.logger.info("Recycled WKWebView to reclaim WebContent memory")
@@ -254,6 +319,9 @@ class ViewController: NSViewController {
                 } else {
                     self.loadMessenger()
                 }
+            },
+            onMemoryPressureTrim: { [weak self] in
+                self?.trimWebKitMemoryCache()
             },
             checkHasUnsentDraft: { [weak self] completion in
                 guard let webView = self?.webView else {
@@ -462,6 +530,7 @@ class ViewController: NSViewController {
         deliverPendingThread(keepOnFailure: true)
 
         // Bring window to front (including restoring from Dock if minimized)
+        handleWindowShown()
         NSApp.activate(ignoringOtherApps: true)
         if let window = view.window {
             if window.isMiniaturized {
@@ -710,6 +779,7 @@ extension ViewController: WKUIDelegate {
             return nil
         } else if GoofyPolicy.isCallPopupURL(url) {
             configuration.userContentController = WKUserContentController()
+            configuration.mediaTypesRequiringUserActionForPlayback = []
             let controller = CallWindowController(configuration: configuration) {
                 [weak self] closed in
                 self?.callWindowControllers.removeAll { $0 === closed }

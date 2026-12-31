@@ -14,6 +14,7 @@ final class WindowChromeController: NSObject {
     static let lastThemeColorKey = "LastThemeBackgroundColor"
 
     let trafficLightsView = VerticalTrafficLightsView(frame: .zero)
+    var onWindowShown: (() -> Void)?
 
     private var themeBackgroundColor: NSColor?
     private var lastPersistedThemeColor: String?
@@ -121,6 +122,12 @@ final class WindowChromeController: NSObject {
         center.addObserver(
             self, selector: #selector(windowDidResize(_:)),
             name: NSWindow.didResizeNotification, object: window)
+        center.addObserver(
+            self, selector: #selector(windowDidBecomeKey(_:)),
+            name: NSWindow.didBecomeKeyNotification, object: window)
+        center.addObserver(
+            self, selector: #selector(windowDidDeminiaturize(_:)),
+            name: NSWindow.didDeminiaturizeNotification, object: window)
         center.addObserver(
             self, selector: #selector(windowDidResignKey(_:)),
             name: NSWindow.didResignKeyNotification, object: window)
@@ -254,6 +261,14 @@ final class WindowChromeController: NSObject {
     @objc private func windowDidResize(_ notification: Notification) {
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         VerticalTrafficLightsView.hideStandardTrafficLights(in: window)
+    }
+
+    @objc private func windowDidBecomeKey(_ notification: Notification) {
+        onWindowShown?()
+    }
+
+    @objc private func windowDidDeminiaturize(_ notification: Notification) {
+        onWindowShown?()
     }
 
     @objc private func windowDidResignKey(_ notification: Notification) {

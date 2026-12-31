@@ -86,6 +86,11 @@ window.__GOOFY = {
   hasReportedThreadsHealth: false,
   lastMarkedHeaders: null,
   lastMarkedLightboxControls: null,
+  _layoutChangeHandler: null,
+
+  notifyLayoutChange: function () {
+    this._layoutChangeHandler?.();
+  },
 
   postToNative: function (message) {
     if (
@@ -125,6 +130,107 @@ window.__GOOFY = {
     this.postToNative({ type: "log", message: logEntry });
   },
 
+  // --- Event-driven element lifecycle watcher (zero polling intervals) ---
+
+  observeElementLifecycle: function (elements, onCheck) {
+    let stopped = false;
+    let resizeObserver = null;
+    let mutationObserver = null;
+
+    const list = Array.from(elements || []).filter(Boolean);
+    if (list.length === 0) {
+      return { disconnect: () => {} };
+    }
+
+    const trigger = () => {
+      if (!stopped) onCheck();
+    };
+
+    if (typeof ResizeObserver === "function") {
+      const lastSizes = new WeakMap();
+      resizeObserver = new ResizeObserver((entries) => {
+        if (!Array.isArray(entries) || entries.length === 0) {
+          trigger();
+          return;
+        }
+        let changed = false;
+        for (const entry of entries) {
+          const target = entry?.target;
+          const rect = entry?.contentRect;
+          const key = rect
+            ? `${Math.round(rect.width)}x${Math.round(rect.height)}`
+            : "";
+          if (!target) {
+            changed = true;
+            continue;
+          }
+          if (!lastSizes.has(target)) {
+            lastSizes.set(target, key);
+            if (rect && (rect.width === 0 || rect.height === 0)) {
+              changed = true;
+            }
+          } else if (lastSizes.get(target) !== key) {
+            lastSizes.set(target, key);
+            changed = true;
+          }
+        }
+        if (changed) trigger();
+      });
+      for (const el of list) {
+        try {
+          resizeObserver.observe(el);
+        } catch {
+          // Ignore non-Element test mocks
+        }
+      }
+    }
+
+    if (typeof MutationObserver === "function") {
+      const observed = new Set();
+      mutationObserver = new MutationObserver(() => trigger());
+      for (const el of list) {
+        if (!observed.has(el)) {
+          observed.add(el);
+          try {
+            mutationObserver.observe(el, {
+              attributes: true,
+              attributeFilter: ["hidden", "style", "class"],
+            });
+          } catch {
+            // Ignore non-Node test mocks
+          }
+        }
+        let parent = el.parentElement || null;
+        while (parent) {
+          if (!observed.has(parent)) {
+            observed.add(parent);
+            try {
+              mutationObserver.observe(parent, {
+                childList: true,
+                subtree: false,
+                attributes: true,
+                attributeFilter: ["hidden", "style", "class"],
+              });
+            } catch {
+              // Ignore non-Node test mocks
+            }
+          }
+          parent = parent.parentElement || null;
+        }
+      }
+    }
+
+    return {
+      disconnect: () => {
+        stopped = true;
+        resizeObserver?.disconnect();
+        resizeObserver = null;
+        mutationObserver?.disconnect();
+        mutationObserver = null;
+      },
+    };
+  },
+
   // --- Reusable observer that re-attaches when the element is removed ---
 
   observe: function (selector, callback, options = {}) {
@@ -134,7 +240,6 @@ window.__GOOFY = {
       characterData = false,
       retryInterval = undefined,
       debounceMs = 0,
-      removalCheckInterval = 2000,
       onSetup = null,
       onRemove = null,
     } = options;
@@ -143,8 +248,8 @@ window.__GOOFY = {
     let retryAttempt = 0;
     let contentObserver = null;
     let mountObserver = null;
+    let lifecycleHandle = null;
     let visibilityHandler = null;
-    let removalTimer = null;
     let retryTimer = null;
     let debounceTimer = null;
     let stopped = false;
@@ -153,6 +258,13 @@ window.__GOOFY = {
       if (mountObserver) {
         mountObserver.disconnect();
         mountObserver = null;
+      }
+    };
+
+    const disconnectLifecycle = () => {
+      if (lifecycleHandle) {
+        lifecycleHandle.disconnect();
+        lifecycleHandle = null;
       }
     };
 
@@ -178,10 +290,6 @@ window.__GOOFY = {
       if (debounceTimer !== null) {
         clearTimeout(debounceTimer);
         debounceTimer = null;
-      }
-      if (removalTimer !== null) {
-        clearInterval(removalTimer);
-        removalTimer = null;
       }
     };
 
@@ -240,8 +348,10 @@ window.__GOOFY = {
       contentObserver.observe(element, { subtree, childList, characterData });
 
       const reattach = () => {
+        if (stopped) return;
         this.log(`observe(${selector}): removed or hidden, re-attaching`);
         clearTimers();
+        disconnectLifecycle();
         removeVisibilityListener();
         contentObserver?.disconnect();
         contentObserver = null;
@@ -249,25 +359,26 @@ window.__GOOFY = {
         setup();
       };
 
-      removeVisibilityListener();
-      if (typeof document.addEventListener === "function") {
-        visibilityHandler = () => {
-          if (stopped || document.hidden) return;
-          if (!document.contains(element) || !this.isElementVisible(element)) {
-            reattach();
-          }
-        };
-        document.addEventListener("visibilitychange", visibilityHandler, false);
-      }
-
-      if (removalTimer !== null) clearInterval(removalTimer);
-      removalTimer = setInterval(() => {
+      const checkRemovedOrHidden = () => {
+        if (stopped) return;
         const removed = !document.contains(element);
         const hidden = !removed && !document.hidden && !this.isElementVisible(element);
         if (removed || hidden) {
           reattach();
         }
-      }, removalCheckInterval);
+      };
+
+      disconnectLifecycle();
+      lifecycleHandle = this.observeElementLifecycle([element], checkRemovedOrHidden);
+
+      removeVisibilityListener();
+      if (typeof document.addEventListener === "function") {
+        visibilityHandler = () => {
+          if (stopped || document.hidden) return;
+          checkRemovedOrHidden();
+        };
+        document.addEventListener("visibilitychange", visibilityHandler, false);
+      }
     };
 
     setup();
@@ -277,6 +388,7 @@ window.__GOOFY = {
         stopped = true;
         clearTimers();
         disconnectMountObserver();
+        disconnectLifecycle();
         removeVisibilityListener();
         contentObserver?.disconnect();
         contentObserver = null;
@@ -294,6 +406,41 @@ window.__GOOFY = {
       return el ? [el] : [];
     }
     return [];
+  },
+
+  queryControlsOutside: function (container, excludeSelector) {
+    if (!container) return [];
+    const controlSelector = this.TOP_LEFT_CONTROL_SELECTOR;
+    if (
+      container.children &&
+      typeof container.matches === "function" &&
+      typeof container.querySelectorAll === "function"
+    ) {
+      const results = [];
+      const stack = [];
+      for (let i = container.children.length - 1; i >= 0; i -= 1) {
+        stack.push(container.children[i]);
+      }
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node || typeof node.matches !== "function") continue;
+        if (excludeSelector && node.matches(excludeSelector)) continue;
+        if (node.matches('[role="banner"], [hidden]')) continue;
+        if (node.matches(controlSelector)) {
+          results.push(node);
+        }
+        const children = node.children;
+        if (children && children.length > 0) {
+          for (let i = children.length - 1; i >= 0; i -= 1) {
+            stack.push(children[i]);
+          }
+        }
+      }
+      return results;
+    }
+    return this.queryAll(container, controlSelector).filter(
+      (el) => !excludeSelector || !el.closest?.(excludeSelector),
+    );
   },
 
   isElementVisible: function (element) {
@@ -663,12 +810,11 @@ window.__GOOFY = {
       }
 
       let navTargets = target ? [target] : [];
-      const topLeftControls = this.queryAll(
+      const topLeftControls = this.queryControlsOutside(
         nav,
-        this.TOP_LEFT_CONTROL_SELECTOR,
+        '[role="grid"], [role="tablist"]',
       ).filter((el) => {
         if (!this.isElementVisible(el)) return false;
-        if (el.closest?.('[role="grid"], [role="tablist"]')) return false;
         if (typeof el.getBoundingClientRect !== "function") return false;
         const position =
           typeof getComputedStyle === "function"
@@ -867,20 +1013,13 @@ window.__GOOFY = {
       const fallbackContainers =
         navs.length > 0 ? navs : this.getVisibleTopLeftMains();
       for (const container of fallbackContainers) {
-        const controls = this.queryAll(
+        const controls = this.queryControlsOutside(
           container,
-          this.TOP_LEFT_CONTROL_SELECTOR,
+          '[role="grid"], [role="tablist"], [role="dialog"]',
         );
         for (const control of controls) {
-          if (!this.isElementVisible(control)) continue;
-          if (
-            control.closest?.(
-              '[role="grid"], [role="tablist"], [role="dialog"]',
-            )
-          ) {
-            continue;
-          }
           if (targets.has(control)) continue;
+          if (!this.isElementVisible(control)) continue;
           if (typeof control.getBoundingClientRect !== "function") continue;
           const rect = control.getBoundingClientRect();
           if (!this.isRectInTrafficLightsZone(rect, maxLeft, maxTop)) continue;
@@ -913,6 +1052,7 @@ window.__GOOFY = {
   },
 
   observeSidebarHeader: function () {
+    let stopped = false;
     let lastHref = window.location?.href || "";
     let lastHasNav = this.getVisibleSidebarNavs().length > 0;
     let lastHasMain = this.getVisibleTopLeftMains().length > 0;
@@ -920,6 +1060,10 @@ window.__GOOFY = {
     let earlyTimer = null;
     const trailingTimers = new Set();
     let resizeTimer = null;
+    let mutationTimer = null;
+    let lifecycleHandle = null;
+    let structuralObserver = null;
+    let rootAttrObserver = null;
 
     const getUncoveredTopLeftMap = () => {
       const uncovered = new Map();
@@ -946,12 +1090,11 @@ window.__GOOFY = {
         for (const heading of headings) {
           recordIfInZone(heading, maxLeft);
         }
-        const controls = this.queryAll(
+        const controls = this.queryControlsOutside(
           container,
-          this.TOP_LEFT_CONTROL_SELECTOR,
+          '[role="grid"], [role="tablist"]',
         );
         for (const control of controls) {
-          if (control.closest?.('[role="grid"], [role="tablist"]')) continue;
           recordIfInZone(control, maxLeft);
         }
       }
@@ -977,15 +1120,65 @@ window.__GOOFY = {
       trailingTimers.clear();
     };
 
+    const hasNewUncoveredTopLeftElement = () => {
+      const currentUncovered = getUncoveredTopLeftMap();
+      for (const [el, pos] of currentUncovered) {
+        if (lastUncovered.get(el) !== pos) return true;
+      }
+      return false;
+    };
+
+    const checkAndRefresh = () => {
+      if (stopped || document.hidden) return;
+      const currentHref = window.location?.href || "";
+      const currentHasNav = this.getVisibleSidebarNavs().length > 0;
+      const currentHasMain = this.getVisibleTopLeftMains().length > 0;
+      const markedStale = lastMarked.some(
+        (el) => !document.contains(el) || !this.isElementVisible(el),
+      );
+      if (
+        currentHref !== lastHref ||
+        currentHasNav !== lastHasNav ||
+        currentHasMain !== lastHasMain ||
+        markedStale ||
+        hasNewUncoveredTopLeftElement()
+      ) {
+        refresh();
+      }
+    };
+
+    const scheduleCoalescedCheck = () => {
+      if (stopped || document.hidden || mutationTimer !== null) return;
+      mutationTimer = setTimeout(() => {
+        mutationTimer = null;
+        checkAndRefresh();
+      }, 80);
+    };
+
+    const bindLifecycleWatchers = () => {
+      lifecycleHandle?.disconnect();
+      const watched = new Set([
+        ...lastMarked,
+        ...this.queryAll(document, '[role="navigation"]'),
+      ]);
+      lifecycleHandle = this.observeElementLifecycle(
+        watched,
+        scheduleCoalescedCheck,
+      );
+    };
+
     const refresh = () => {
+      if (stopped) return;
       lastHref = window.location?.href || "";
       lastHasNav = this.getVisibleSidebarNavs().length > 0;
       lastHasMain = this.getVisibleTopLeftMains().length > 0;
       lastMarked = this.markSidebarHeader();
       lastUncovered = getUncoveredTopLeftMap();
+      bindLifecycleWatchers();
     };
 
     const scheduleRefreshBurst = () => {
+      if (stopped) return;
       if (earlyTimer === null) {
         earlyTimer = setTimeout(() => {
           earlyTimer = null;
@@ -1004,6 +1197,66 @@ window.__GOOFY = {
         trailingTimers.add(id);
       }
     };
+
+    bindLifecycleWatchers();
+
+    const layoutChangeHandler = () => {
+      if (stopped || document.hidden) return;
+      checkAndRefresh();
+      scheduleRefreshBurst();
+    };
+    this._layoutChangeHandler = layoutChangeHandler;
+
+    const isRelevantLayoutMutation = (records) => {
+      if (!Array.isArray(records) || records.length === 0) return true;
+      for (const rec of records) {
+        const target = rec?.target;
+        if (
+          target &&
+          typeof target.closest === "function" &&
+          target.closest(
+            '[role="grid"], [role="listbox"], [role="log"], [role="textbox"]',
+          )
+        ) {
+          continue;
+        }
+        const added = rec?.addedNodes ? Array.from(rec.addedNodes) : [];
+        const removed = rec?.removedNodes ? Array.from(rec.removedNodes) : [];
+        if (added.length === 0 && removed.length === 0) return true;
+        for (const node of added) {
+          if (!node || node.nodeType === 1) return true;
+        }
+        for (const node of removed) {
+          if (!node || node.nodeType === 1) return true;
+        }
+      }
+      return false;
+    };
+
+    const structuralRoot = document.body || document.documentElement;
+    if (structuralRoot && typeof MutationObserver === "function") {
+      structuralObserver = new MutationObserver((records) => {
+        if (stopped || document.hidden) return;
+        if (isRelevantLayoutMutation(records)) {
+          scheduleCoalescedCheck();
+        }
+      });
+      structuralObserver.observe(structuralRoot, {
+        childList: true,
+        subtree: true,
+      });
+    }
+
+    if (document.documentElement && typeof MutationObserver === "function") {
+      rootAttrObserver = new MutationObserver(() => {
+        if (stopped || document.hidden) return;
+        checkAndRefresh();
+      });
+      rootAttrObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["class", "style"],
+      });
+    }
 
     let clickHandler = null;
     let visibilityHandler = null;
@@ -1041,36 +1294,22 @@ window.__GOOFY = {
       window.addEventListener("resize", onResize, false);
     }
 
-    const hasNewUncoveredTopLeftElement = () => {
-      const currentUncovered = getUncoveredTopLeftMap();
-      for (const [el, pos] of currentUncovered) {
-        if (lastUncovered.get(el) !== pos) return true;
-      }
-      return false;
-    };
-
-    const healthTimer = setInterval(() => {
-      if (document.hidden) return;
-      const currentHref = window.location?.href || "";
-      const currentHasNav = this.getVisibleSidebarNavs().length > 0;
-      const currentHasMain = this.getVisibleTopLeftMains().length > 0;
-      const markedStale = lastMarked.some(
-        (el) => !document.contains(el) || !this.isElementVisible(el),
-      );
-      if (
-        currentHref !== lastHref ||
-        currentHasNav !== lastHasNav ||
-        currentHasMain !== lastHasMain ||
-        markedStale ||
-        hasNewUncoveredTopLeftElement()
-      ) {
-        refresh();
-      }
-    }, 500);
-
     return {
       disconnect: () => {
-        clearInterval(healthTimer);
+        stopped = true;
+        if (this._layoutChangeHandler === layoutChangeHandler) {
+          this._layoutChangeHandler = null;
+        }
+        lifecycleHandle?.disconnect();
+        lifecycleHandle = null;
+        structuralObserver?.disconnect();
+        structuralObserver = null;
+        rootAttrObserver?.disconnect();
+        rootAttrObserver = null;
+        if (mutationTimer !== null) {
+          clearTimeout(mutationTimer);
+          mutationTimer = null;
+        }
         if (resizeTimer !== null) {
           clearTimeout(resizeTimer);
           resizeTimer = null;

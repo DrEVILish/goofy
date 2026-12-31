@@ -51,6 +51,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         // Hide window instead of closing when close button or CMD+W is pressed
+        (sender.contentViewController as? ViewController)?.handleWindowHidden()
         sender.orderOut(nil)
         return false
     }
@@ -63,6 +64,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let windowsToRestore = WebViewHelpers.windowsToRestore(
             allWindows: sender.windows, mainWindow: mainWindow)
         for window in windowsToRestore {
+            (window.contentViewController as? ViewController)?.handleWindowShown()
             if window.isMiniaturized {
                 window.deminiaturize(self)
             }

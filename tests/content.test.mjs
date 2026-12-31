@@ -36,6 +36,7 @@ function createFakeEnvironment({
 } = {}) {
   const messages = [];
   const observers = [];
+  const resizeObservers = [];
   const intervals = [];
   const timeouts = [];
   const mediaListeners = [];
@@ -258,8 +259,26 @@ function createFakeEnvironment({
     disconnect() {
       this.disconnected = true;
     }
-    fire() {
-      if (!this.disconnected) this.cb();
+    fire(records = []) {
+      if (!this.disconnected) this.cb(records);
+    }
+  }
+
+  class FakeResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.disconnected = false;
+      this.targets = [];
+      resizeObservers.push(this);
+    }
+    observe(target) {
+      this.targets.push(target);
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    fire(entries = []) {
+      if (!this.disconnected) this.cb(entries);
     }
   }
 
@@ -338,6 +357,7 @@ function createFakeEnvironment({
       : {}),
     Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
     MutationObserver: FakeMutationObserver,
+    ResizeObserver: FakeResizeObserver,
     URL,
     console: { log() {} },
     setTimeout(fn, ms) {
@@ -366,9 +386,84 @@ function createFakeEnvironment({
     goofy: window.__GOOFY,
     messages,
     observers,
+    resizeObservers,
     location,
     timeouts,
     intervals,
+    findGridObserver() {
+      return observers.find(
+        (o) => !o.disconnected && o.observed?.options?.characterData === true,
+      );
+    },
+    findThemeObserver() {
+      return observers.find(
+        (o) =>
+          !o.disconnected &&
+          o.targets.length === 2 &&
+          o.targets[0].target === documentElement &&
+          o.targets[1].target === body,
+      );
+    },
+    findRootAttrObserver() {
+      return observers.find(
+        (o) =>
+          !o.disconnected &&
+          o.targets.length === 1 &&
+          o.targets[0].target === documentElement &&
+          o.targets[0].options?.attributes === true,
+      );
+    },
+    findStructuralObserver() {
+      const root = body || documentElement;
+      return observers.find(
+        (o) =>
+          !o.disconnected &&
+          o.targets.some(
+            (t) =>
+              t.target === root &&
+              t.options?.childList === true &&
+              t.options?.subtree === true,
+          ),
+      );
+    },
+    triggerLifecycleChange(target = null) {
+      for (const ro of [...resizeObservers]) {
+        if (ro.disconnected) continue;
+        if (!target || ro.targets.includes(target)) {
+          ro.fire([]);
+        }
+      }
+      for (const mo of [...observers]) {
+        if (mo.disconnected) continue;
+        if (
+          mo.targets.some(
+            (t) =>
+              (!target || t.target === target) &&
+              t.options?.attributes === true &&
+              Array.isArray(t.options?.attributeFilter) &&
+              t.options.attributeFilter.includes("hidden"),
+          )
+        ) {
+          mo.fire([]);
+        }
+      }
+    },
+    triggerStructuralMutation(records = []) {
+      const root = body || documentElement;
+      for (const mo of [...observers]) {
+        if (mo.disconnected) continue;
+        if (
+          mo.targets.some(
+            (t) =>
+              t.target === root &&
+              t.options?.childList === true &&
+              t.options?.subtree === true,
+          )
+        ) {
+          mo.fire(records);
+        }
+      }
+    },
     setInboxSelected(value) {
       currentInboxSelected = value;
     },
@@ -454,8 +549,10 @@ test("init enables characterData, debounces callbacks, and baselines snapshots o
   });
 
   const handle = env.goofy.init();
-  assert.equal(env.observers.length, 2);
-  assert.equal(env.observers[0].observed.options.characterData, true);
+  assert.equal(env.intervals.length, 0);
+  const gridObs = env.findGridObserver();
+  assert.ok(gridObs, "expected active grid MutationObserver");
+  assert.equal(gridObs.observed.options.characterData, true);
   // First setup silenced existing unread thread and recorded baseline
   assert.equal(notifications(env.messages).length, 0);
   assert.deepEqual(badges(env.messages), [{ type: "badge", count: 1 }]);
@@ -465,8 +562,8 @@ test("init enables characterData, debounces callbacks, and baselines snapshots o
     { href: "/messages/t/2", name: "Bob", snippet: "hi!", unread: true },
     { href: "/messages/t/1", name: "Alice", snippet: "old", unread: true },
   ]);
-  env.observers[0].fire();
-  env.observers[0].fire();
+  gridObs.fire();
+  gridObs.fire();
   assert.equal(notifications(env.messages).length, 0);
   env.flushTimeouts();
 
@@ -484,16 +581,16 @@ test("init enables characterData, debounces callbacks, and baselines snapshots o
     { href: "/messages/t/2", name: "Bob", snippet: "second msg", unread: true },
     { href: "/messages/t/1", name: "Alice", snippet: "old", unread: true },
   ]);
-  env.observers[0].fire();
+  gridObs.fire();
   env.flushTimeouts();
 
   assert.equal(notifications(env.messages).length, 2);
   assert.equal(notifications(env.messages)[1].body, "second msg");
 
   handle.disconnect();
-  assert.equal(env.observers[0].disconnected, true);
-  assert.equal(env.observers[1].disconnected, true);
-  assert.equal(env.intervals.every((i) => i.cleared), true);
+  assert.equal(env.observers.every((o) => o.disconnected), true);
+  assert.equal(env.resizeObservers.every((o) => o.disconnected), true);
+  assert.equal(env.intervals.length, 0);
 });
 
 test("muted threads and ignored prefixes do not notify", () => {
@@ -617,31 +714,34 @@ test("observe re-attaches when the grid element is removed", () => {
     threads: [{ href: "/messages/t/1", name: "Alice", snippet: "hi", unread: true }],
   });
   const handle = env.goofy.init();
-  assert.equal(env.observers.length, 2);
+  assert.equal(env.intervals.length, 0);
+  const firstGridObs = env.findGridObserver();
+  assert.ok(firstGridObs);
 
   env.setGridPresent(false);
-  env.runIntervals();
-  assert.equal(env.observers[0].disconnected, true);
+  env.triggerLifecycleChange();
+  assert.equal(firstGridObs.disconnected, true);
   assert.equal(env.goofy.threadSnapshots, null);
   assert.equal(env.goofy.lastBadgeCount, null);
 
   env.setGridPresent(true);
   env.flushTimeouts();
-  assert.equal(env.observers.length, 4);
-  assert.equal(env.observers[2].disconnected, true);
+  const secondGridObs = env.findGridObserver();
+  assert.ok(secondGridObs && secondGridObs !== firstGridObs);
   assert.deepEqual(badges(env.messages), [
     { type: "badge", count: 1 },
     { type: "badge", count: 1 },
   ]);
 
   handle.disconnect();
-  assert.equal(env.observers[1].disconnected, true);
-  assert.equal(env.observers[3].disconnected, true);
+  assert.equal(env.observers.every((o) => o.disconnected), true);
+  assert.equal(env.resizeObservers.every((o) => o.disconnected), true);
 });
 
 test("empty initial grid baselines on delayed first render before notifying on next message", () => {
   const env = createFakeEnvironment({ threads: [] });
   const handle = env.goofy.init();
+  const gridObs = env.findGridObserver();
   assert.equal(env.goofy.threadSnapshots, null);
   assert.equal(notifications(env.messages).length, 0);
 
@@ -649,7 +749,7 @@ test("empty initial grid baselines on delayed first render before notifying on n
   env.setThreads([
     { href: "/messages/t/initial", name: "Alice", snippet: "old unread", unread: true },
   ]);
-  env.observers[0].fire();
+  gridObs.fire();
   env.flushTimeouts();
   assert.equal(notifications(env.messages).length, 0);
   assert.deepEqual(badges(env.messages), [
@@ -662,7 +762,7 @@ test("empty initial grid baselines on delayed first render before notifying on n
     { href: "/messages/t/new", name: "Bob", snippet: "new msg", unread: true },
     { href: "/messages/t/initial", name: "Alice", snippet: "old unread", unread: true },
   ]);
-  env.observers[0].fire();
+  gridObs.fire();
   env.flushTimeouts();
   assert.deepEqual(notifications(env.messages), [
     {
@@ -768,17 +868,17 @@ test("observe retries when grid is initially missing and baselines once mounted"
     ],
   });
   const handle = env.goofy.init();
-  assert.equal(env.observers.length, 2);
+  assert.equal(env.findGridObserver(), undefined);
   assert.equal(env.timeouts.length, 1);
 
   env.setGridPresent(true);
   env.flushTimeouts();
-  assert.equal(env.observers.length, 3);
-  assert.equal(env.observers[0].disconnected, true);
+  assert.ok(env.findGridObserver(), "grid observer attached after mount");
   assert.equal(notifications(env.messages).length, 0);
   assert.deepEqual(badges(env.messages), [{ type: "badge", count: 1 }]);
 
   handle.disconnect();
+  assert.equal(env.observers.every((o) => o.disconnected), true);
 });
 
 test("getTextWithImageAlts returns empty string for null and undefined", () => {
@@ -978,15 +1078,14 @@ test("observe disconnect cancels pending debounced callback", () => {
 test("observe disconnect cancels pending retry timer when element is missing", () => {
   const env = createFakeEnvironment({ gridPresent: false });
   const handle = env.goofy.init();
-  assert.equal(env.observers.length, 2);
+  const observerCountBeforeDisconnect = env.observers.length;
   assert.equal(env.timeouts.length, 1);
 
   handle.disconnect();
   env.setGridPresent(true);
   env.flushTimeouts();
-  assert.equal(env.observers.length, 2);
-  assert.equal(env.observers[0].disconnected, true);
-  assert.equal(env.observers[1].disconnected, true);
+  assert.equal(env.observers.length, observerCountBeforeDisconnect);
+  assert.equal(env.observers.every((o) => o.disconnected), true);
 });
 
 test("observe cancels pending debounced callback when observed element is removed", () => {
@@ -1004,7 +1103,7 @@ test("observe cancels pending debounced callback when observed element is remove
 
   env.observers[0].fire();
   env.setGridPresent(false);
-  env.runIntervals();
+  env.triggerLifecycleChange();
   env.flushTimeouts();
   assert.equal(calls, 0);
   handle.disconnect();
@@ -1176,24 +1275,24 @@ test("observe handles repeated removals and re-attachments with default null cal
   const handle = env.goofy.observe('[role="navigation"] [role="grid"]', () => {
     calls += 1;
   });
-  assert.equal(env.observers.length, 1);
+  assert.equal(env.intervals.length, 0);
 
   for (let i = 0; i < 2; i += 1) {
     env.setGridPresent(false);
-    env.runIntervals();
+    env.triggerLifecycleChange();
     env.setGridPresent(true);
     env.flushTimeouts();
   }
 
-  assert.equal(env.observers.length, 5);
-  assert.equal(env.observers[0].disconnected, true);
-  assert.equal(env.observers[1].disconnected, true);
-  assert.equal(env.observers[2].disconnected, true);
-  assert.equal(env.observers[3].disconnected, true);
-  assert.equal(env.observers[4].disconnected, false);
-  env.observers[4].fire();
+  const activeContentObs = env.observers.filter(
+    (o) => !o.disconnected && o.observed?.options?.subtree === true,
+  );
+  assert.equal(activeContentObs.length, 1);
+  activeContentObs[0].fire();
   assert.equal(calls, 1);
   handle.disconnect();
+  assert.equal(env.observers.every((o) => o.disconnected), true);
+  assert.equal(env.resizeObservers.every((o) => o.disconnected), true);
 });
 
 test("reportHealth logs structural counts without private content on setup and firstRun", () => {
@@ -1414,10 +1513,11 @@ test("syncTheme walks up past transparent/translucent children, deduplicates, an
   });
 
   const handle = env.goofy.init();
-  assert.equal(env.observers.length, 2);
-  assert.equal(env.observers[1].targets.length, 2);
-  assert.equal(env.observers[1].targets[0].target, documentElement);
-  assert.equal(env.observers[1].targets[1].target, body);
+  const themeObs = env.findThemeObserver();
+  assert.ok(themeObs, "expected theme MutationObserver");
+  assert.equal(themeObs.targets.length, 2);
+  assert.equal(themeObs.targets[0].target, documentElement);
+  assert.equal(themeObs.targets[1].target, body);
   assert.equal(env.getMediaListenerCount(), 1);
   assert.deepEqual(themes(env.messages), [
     { type: "theme", backgroundColor: "rgb(28, 28, 29)" },
@@ -1429,7 +1529,7 @@ test("syncTheme walks up past transparent/translucent children, deduplicates, an
 
   // Theme switches via documentElement class/style mutation
   styles.set(body, { backgroundColor: "rgb(255, 255, 255)" });
-  env.observers[1].fire();
+  themeObs.fire();
   assert.deepEqual(themes(env.messages), [
     { type: "theme", backgroundColor: "rgb(28, 28, 29)" },
     { type: "theme", backgroundColor: "rgb(255, 255, 255)" },
@@ -1446,8 +1546,7 @@ test("syncTheme walks up past transparent/translucent children, deduplicates, an
 
   // Disconnect cleans up both theme observer and matchMedia listener
   handle.disconnect();
-  assert.equal(env.observers[0].disconnected, true);
-  assert.equal(env.observers[1].disconnected, true);
+  assert.equal(env.observers.every((o) => o.disconnected), true);
   assert.equal(env.getMediaListenerCount(), 0);
 });
 
@@ -1951,17 +2050,21 @@ test("observeSidebarHeader self-heals on location change and when marked header 
     markedHeaders: () => Array.from(marked),
   });
   const handle = env.goofy.observeSidebarHeader();
+  assert.equal(env.intervals.length, 0);
   assert.equal(headerA.getAttribute("data-goofy-header"), "true");
   assert.equal(headerB.getAttribute("data-goofy-header"), null);
 
-  // Swap visibility without click/popstate; 500ms interval self-heals
+  // Swap visibility without click/popstate; lifecycle ResizeObserver/MutationObserver self-heals
   visibleA = false;
-  env.runIntervals();
+  env.triggerLifecycleChange(headerA);
+  env.flushTimeouts();
   assert.equal(headerA.getAttribute("data-goofy-header"), null);
   assert.equal(headerB.getAttribute("data-goofy-header"), "true");
 
   handle.disconnect();
-  assert.equal(env.intervals.every((i) => i.cleared), true);
+  assert.equal(env.observers.every((o) => o.disconnected), true);
+  assert.equal(env.resizeObservers.every((o) => o.disconnected), true);
+  assert.equal(env.intervals.length, 0);
 });
 
 test("observe uses stepped retry backoff by default and re-attaches when grid becomes hidden", () => {
@@ -1991,17 +2094,19 @@ test("observe uses stepped retry backoff by default and re-attaches when grid be
   env.flushTimeouts();
   assert.equal(env.timeouts.at(-1).ms, 3000);
 
-  // Mount visible grid -> attaches (index 0 was mountObserver, index 1 is contentObserver)
+  // Mount visible grid -> attaches (mountObserver disconnected, contentObserver + lifecycle watchers active)
   currentGrids = [hiddenGrid, visibleGrid];
   env.flushTimeouts();
-  assert.equal(env.observers.length, 2);
+  assert.equal(env.intervals.length, 0);
   assert.equal(env.observers[0].disconnected, true);
+  const contentObs = env.observers[1];
+  assert.equal(contentObs.disconnected, false);
 
-  // Hide the attached grid (still in DOM) -> removal interval detaches and re-attaches
+  // Hide the attached grid (still in DOM) -> lifecycle watcher detaches and re-attaches
   styles.set(visibleGrid, { display: "none" });
   currentGrids = [visibleGrid];
-  env.runIntervals();
-  assert.equal(env.observers[1].disconnected, true);
+  env.triggerLifecycleChange(visibleGrid);
+  assert.equal(contentObs.disconnected, true);
 
   handle.disconnect();
 });
@@ -2105,6 +2210,7 @@ test("checkForNewMessages and updateBadgeCount scope to provided visible grid an
 function createTrackedNode(tagName, { parentElement = null, children = {} } = {}) {
   const attrs = new Map();
   const node = {
+    nodeType: 1,
     tagName,
     parentElement,
     setAttribute(k, v) {
@@ -2298,13 +2404,15 @@ test("markSidebarHeader falls back to narrow [role=\"main\"] top bar and unmarks
   // Switch to <header> top bar inside narrow [role="main"]
   useDivBar = false;
   mainBackLeft = 8;
-  env.runIntervals();
+  env.triggerStructuralMutation([{ target: main, addedNodes: [mainHeader], removedNodes: [mainDivBar] }]);
+  env.flushTimeouts();
   assert.equal(mainDivBar.getAttribute("data-goofy-header"), null);
   assert.equal(mainHeader.getAttribute("data-goofy-header"), "true");
 
   // Unmark [role="main"] automatically when sidebar [role="navigation"] reappears
   navVisible = true;
-  env.runIntervals();
+  env.triggerLifecycleChange(nav);
+  env.flushTimeouts();
   assert.equal(navHeader.getAttribute("data-goofy-header"), "true");
   assert.equal(mainHeader.getAttribute("data-goofy-header"), null);
 
@@ -2377,7 +2485,8 @@ test("markSidebarHeader clears [role=\"dialog\"] lightbox controls (top-bar and 
 
   // Standalone fixed close button gets data-goofy-lightbox-control and clears topBar header
   useTopBar = false;
-  env.runIntervals();
+  env.triggerStructuralMutation([{ target: dialog, addedNodes: [standaloneClose], removedNodes: [topBar] }]);
+  env.flushTimeouts();
   assert.equal(topBar.getAttribute("data-goofy-header"), null);
   assert.equal(standaloneClose.getAttribute("data-goofy-lightbox-control"), "true");
 
@@ -2388,7 +2497,8 @@ test("markSidebarHeader clears [role=\"dialog\"] lightbox controls (top-bar and 
 
   // Closing the dialog removes stale data-goofy-lightbox-control marker
   dialogOpen = false;
-  env.runIntervals();
+  env.triggerStructuralMutation([{ target: dialog, addedNodes: [], removedNodes: [standaloneClose] }]);
+  env.flushTimeouts();
   assert.equal(standaloneClose.getAttribute("data-goofy-lightbox-control"), null);
   assert.equal(topBar.getAttribute("data-goofy-header"), null);
 
@@ -2623,7 +2733,7 @@ test("getTrafficLightsBounds scales overlap thresholds with zoom and stops 2x re
   assert.equal(markCalls, 1);
 
   // Shifted controls at left=19 / left=35 must NOT re-trigger refresh at 2.0x zoom
-  env.runIntervals();
+  env.findRootAttrObserver().fire();
   assert.equal(markCalls, 1);
 
   // 0.5x zoom (inset=76 -> maxLeft=74, maxTop=104): button at left=50, top=70 IS caught
@@ -2634,7 +2744,7 @@ test("getTrafficLightsBounds scales overlap thresholds with zoom and stops 2x re
   );
   headingRect = { left: 100, top: 10, width: 120, height: 24 };
   btnRect = { left: 50, top: 70, width: 28, height: 28 };
-  env.runIntervals();
+  env.findRootAttrObserver().fire();
   assert.equal(markCalls, 2);
   assert.equal(row.getAttribute("data-goofy-header"), "true");
 
@@ -2889,22 +2999,25 @@ test("markSidebarHeader measured fallback shifts positioned controls, skips scro
   isFullScreen = false;
   markCalls = 0;
 
-  // Unmovable control stays at left=0: initial refresh runs once, next interval does NOT loop
+  // Unmovable control stays at left=0: initial refresh runs once, repeated checks do NOT loop
   controls = [unmovable];
-  env.runIntervals();
+  env.triggerStructuralMutation([{ target: nav, addedNodes: [unmovable], removedNodes: [] }]);
+  env.flushTimeouts();
   assert.equal(markCalls, 1);
   assert.equal(unmovable.getAttribute("data-goofy-lightbox-control"), "true");
-  env.runIntervals();
+  env.triggerStructuralMutation([{ target: nav, addedNodes: [unmovable], removedNodes: [] }]);
+  env.flushTimeouts();
   assert.equal(markCalls, 1);
 
   // Newly mounted uncovered control DOES trigger a refresh
   extraControl = newlyMounted;
-  env.runIntervals();
+  env.triggerStructuralMutation([{ target: nav, addedNodes: [newlyMounted], removedNodes: [] }]);
+  env.flushTimeouts();
   assert.equal(markCalls, 2);
   assert.equal(newlyMounted.getAttribute("data-goofy-lightbox-control"), "true");
   handle.disconnect();
 
-  // Visible container with no eligible header/control must not spin the 500ms interval
+  // Visible container with no eligible header/control must not spin refreshes
   const emptyTrackers = createMarkerTrackers();
   const emptyMain = {
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 480, height: 700, bottom: 700 }),
@@ -2922,9 +3035,12 @@ test("markSidebarHeader measured fallback shifts positioned controls, skips scro
     return origEmptyMark();
   };
   const emptyHandle = emptyEnv.goofy.observeSidebarHeader();
+  assert.equal(emptyEnv.intervals.length, 0);
   assert.equal(emptyMarkCalls, 1);
-  emptyEnv.runIntervals();
-  emptyEnv.runIntervals();
+  emptyEnv.triggerStructuralMutation([{ target: emptyMain, addedNodes: [{ nodeType: 1 }], removedNodes: [] }]);
+  emptyEnv.flushTimeouts();
+  emptyEnv.triggerStructuralMutation([{ target: emptyMain, addedNodes: [{ nodeType: 1 }], removedNodes: [] }]);
+  emptyEnv.flushTimeouts();
   assert.equal(emptyMarkCalls, 1);
   emptyHandle.disconnect();
 });
@@ -3067,7 +3183,7 @@ test("init grid mutations update badge and notifications without re-running mark
 
   // Grid text/timestamp mutation runs message/badge check without triggering markSidebarHeader again
   env.setThreads([{ href: "/messages/t/1", name: "Alice", snippet: "new ping", unread: true }]);
-  env.observers[0].fire();
+  env.findGridObserver().fire();
   env.flushTimeouts();
   assert.equal(markCalls, callsAfterInit);
   assert.equal(notifications(env.messages).length, 1);
@@ -3077,4 +3193,77 @@ test("init grid mutations update badge and notifications without re-running mark
   ]);
 
   handle.disconnect();
+});
+
+test("zero-polling layout watchers ignore grid/textbox mutations, prune grid subtrees, and respond to notifyLayoutChange", () => {
+  let gridControlRectReads = 0;
+  const gridButton = {
+    matches: (sel) => sel.includes("button") || sel.includes('[role="button"]'),
+    getBoundingClientRect() {
+      gridControlRectReads += 1;
+      return { left: 0, top: 0, width: 32, height: 32 };
+    },
+    children: [],
+  };
+  const gridNode = {
+    matches: (sel) => sel.includes('[role="grid"]'),
+    children: [gridButton],
+  };
+  const headerBackBtn = {
+    matches: (sel) => sel.includes("button") || sel.includes('[role="button"]'),
+    getBoundingClientRect: () => ({ left: 8, top: 10, width: 28, height: 28 }),
+    children: [],
+  };
+  const headerDiv = {
+    matches: () => false,
+    children: [headerBackBtn],
+  };
+  const nav = {
+    matches: (sel) => sel.includes('[role="navigation"]'),
+    querySelectorAll: () => [headerBackBtn, gridButton],
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 360, height: 700 }),
+    children: [headerDiv, gridNode],
+  };
+
+  const env = createFakeEnvironment({
+    allElements: { '[role="navigation"]': [nav] },
+    enableEvents: true,
+  });
+
+  // Subtree-pruning walker returns headerBackBtn and never touches gridButton inside [role="grid"]
+  const controls = env.goofy.queryControlsOutside(nav, '[role="grid"], [role="tablist"]');
+  assert.equal(controls.length, 1);
+  assert.equal(controls[0], headerBackBtn);
+  assert.equal(gridControlRectReads, 0);
+
+  let markCalls = 0;
+  const origMark = env.goofy.markSidebarHeader.bind(env.goofy);
+  env.goofy.markSidebarHeader = () => {
+    markCalls += 1;
+    return origMark();
+  };
+
+  const handle = env.goofy.observeSidebarHeader();
+  assert.equal(env.intervals.length, 0);
+  assert.equal(markCalls, 1);
+
+  // Mutations inside [role="grid"] or [role="textbox"] schedule zero layout refresh timers
+  const gridTarget = { closest: (sel) => (sel.includes('[role="grid"]') ? gridNode : null) };
+  const textNodeOnly = { target: nav, addedNodes: [{ nodeType: 3 }], removedNodes: [] };
+  env.triggerStructuralMutation([
+    { target: gridTarget, addedNodes: [{ nodeType: 1 }], removedNodes: [] },
+    textNodeOnly,
+  ]);
+  assert.equal(env.timeouts.filter((t) => !t.cleared).length, 0);
+  assert.equal(markCalls, 1);
+
+  // Native URL KVO hook notifyLayoutChange() immediately checks and schedules refresh burst on SPA route change
+  env.location.href = "https://www.facebook.com/marketplace/";
+  env.goofy.notifyLayoutChange();
+  assert.equal(markCalls, 2);
+  assert.equal(env.timeouts.filter((t) => !t.cleared).length, 3);
+
+  handle.disconnect();
+  assert.equal(env.timeouts.filter((t) => !t.cleared).length, 0);
+  assert.equal(env.intervals.length, 0);
 });

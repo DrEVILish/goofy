@@ -2663,6 +2663,11 @@ enum WebKitIntegrationTests {
         )
         expectTrue(popupWebView != nil, "createWebViewWith returns popup webView for call URL")
         if let popupWebView {
+            expectEqual(
+                popupWebView.configuration.mediaTypesRequiringUserActionForPlayback,
+                [],
+                "call popup allows immediate WebRTC audio/video playback without extra gesture"
+            )
             expectTrue(
                 popupWebView.configuration.userContentController !== parentUCC,
                 "call popup receives isolated WKUserContentController"
@@ -3014,6 +3019,94 @@ enum WebKitIntegrationTests {
         expectEqual(WebViewHelpers.isDeveloperExtrasEnabled, false, "developerExtrasEnabled respects UserDefaults opt-out")
     }
 
+    static func testMainWebViewAutoplayPolicyWindowHideSuspensionAndURLKVO() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let vc = ViewController(nibName: nil, bundle: nil)
+        vc.view = container
+        vc.recycleWebView(loading: URL(string: "about:blank")!, clearMemoryCache: false)
+
+        expectEqual(
+            vc.webView.configuration.mediaTypesRequiringUserActionForPlayback,
+            .all,
+            "main WKWebView requires user action for media playback to prevent 375 Hz silent WebAudio idle spin"
+        )
+
+        expectEqual(vc.isMediaPlaybackSuspended, false, "media playback starts unsuspended")
+        vc.handleWindowHidden()
+        expectEqual(vc.isMediaPlaybackSuspended, true, "handleWindowHidden suspends idle media playback")
+        vc.handleWindowShown()
+        expectEqual(vc.isMediaPlaybackSuspended, false, "handleWindowShown resumes media playback")
+    }
+
+    static func testReloadControllerTimerToleranceAndMemoryPressure() {
+        var isActive = true
+        var inCall = false
+        var hasDraft = false
+        var currentDate = Date(timeIntervalSince1970: 1_000_000)
+        var trimCount = 0
+        var reloadReasons: [String] = []
+
+        let controller = ReloadController(
+            isLoginActive: { false },
+            isAppActive: { isActive },
+            isInActiveCall: { inCall },
+            hasLoadedURL: { true },
+            onReload: { reason in reloadReasons.append(reason) },
+            onMemoryPressureTrim: { trimCount += 1 },
+            checkHasUnsentDraft: { cb in cb(hasDraft) },
+            now: { currentDate }
+        )
+
+        controller.start()
+        expectEqual(
+            controller.reloadTimerTolerance,
+            ReloadController.reloadTimerToleranceInterval,
+            "reloadTimer configures 5-minute tolerance for App Nap coalescing"
+        )
+
+        // While active: trims cache without disrupting active user with recycle
+        controller.handleMemoryPressure()
+        expectEqual(trimCount, 1, "memory pressure trims cache while active")
+        expectEqual(reloadReasons, [], "memory pressure does not recycle while active")
+
+        // While inactive with unsent draft: trims cache and defers recycle
+        isActive = false
+        hasDraft = true
+        controller.handleMemoryPressure()
+        expectEqual(trimCount, 2, "memory pressure trims cache when draft exists")
+        expectEqual(reloadReasons, [], "memory pressure respects unsent draft guard")
+        expectEqual(controller.reloadPending, true, "deferred draft recycle marks reloadPending")
+
+        // Inactive with no draft: triggers memory-pressure recycle and sets cooldown timestamp
+        hasDraft = false
+        controller.handleMemoryPressure()
+        expectEqual(trimCount, 3, "memory pressure trims cache before recycle")
+        expectEqual(reloadReasons, ["memory-pressure"], "memory pressure recycles inactive WebView")
+        expectTrue(controller.lastRecycleDate != nil, "recycle records lastRecycleDate")
+
+        // Within 30-minute cooldown: trims cache only, no thrash
+        currentDate = currentDate.addingTimeInterval(600)
+        controller.handleMemoryPressure()
+        expectEqual(trimCount, 4, "memory pressure still trims cache during cooldown")
+        expectEqual(reloadReasons, ["memory-pressure"], "cooldown prevents repeated recycles")
+
+        // After 30-minute cooldown: recycles again
+        currentDate = currentDate.addingTimeInterval(1300)
+        inCall = true
+        controller.handleMemoryPressure()
+        expectEqual(reloadReasons, ["memory-pressure"], "active call blocks memory-pressure recycle")
+        inCall = false
+        controller.handleMemoryPressure()
+        expectEqual(
+            reloadReasons,
+            ["memory-pressure", "memory-pressure"],
+            "memory pressure recycles again after cooldown"
+        )
+
+        controller.stop()
+        expectTrue(controller.reloadTimerTolerance == nil, "stop invalidates reloadTimer")
+    }
+
     static func main() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let repoPath = CommandLine.arguments.count > 1
@@ -3051,6 +3144,8 @@ enum WebKitIntegrationTests {
         testWebViewRecyclingPreservesChromeZOrderAndReleasesOldWebView()
         testGitHubUpdaterExtractAndSignatureValidation()
         testDeveloperExtrasPreferenceToggle()
+        testMainWebViewAutoplayPolicyWindowHideSuspensionAndURLKVO()
+        testReloadControllerTimerToleranceAndMemoryPressure()
 
         print("WebKitIntegrationTests: \(passed) passed, \(failed) failed")
         exit(failed > 0 ? 1 : 0)

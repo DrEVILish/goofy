@@ -11,29 +11,37 @@ import Network
 import os
 
 final class ReloadController {
+    static let reloadTimerToleranceInterval: TimeInterval = 5 * 60  // 5 minutes for App Nap coalescing
+
     private let reloadInterval: TimeInterval = 3 * 60 * 60  // 3 hours
     private let isLoginActive: () -> Bool
     private let isAppActive: () -> Bool
     private let isInActiveCall: () -> Bool
     private let hasLoadedURL: () -> Bool
     private let onReload: (_ reason: String) -> Void
+    private let onMemoryPressureTrim: (() -> Void)?
     private let scheduleAfter: (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem
     private let resignActiveGraceDelay: TimeInterval
     private let checkHasUnsentDraft: ((@escaping (Bool) -> Void) -> Void)?
     private let memoryFootprintMB: () -> Double?
+    private let now: () -> Date
 
     private(set) var reloadPending = false
     private(set) var lastLoadFailed = false
     private(set) var retryAttempts = 0
     private(set) var processRecoveryAttempts = 0
     private(set) var wasNetworkConnected = true
+    private(set) var lastRecycleDate: Date?
     private var resignGraceGeneration: UInt64 = 0
     private var draftCheckGeneration: UInt64 = 0
+
+    var reloadTimerTolerance: TimeInterval? { reloadTimer?.tolerance }
 
     nonisolated(unsafe) private var reloadTimer: Timer?
     nonisolated(unsafe) private var pendingReloadWorkItem: DispatchWorkItem?
     nonisolated(unsafe) private var resignGraceWorkItem: DispatchWorkItem?
     nonisolated(unsafe) private var networkMonitor: NWPathMonitor?
+    nonisolated(unsafe) private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     init(
         isLoginActive: @escaping () -> Bool,
@@ -41,17 +49,20 @@ final class ReloadController {
         isInActiveCall: @escaping () -> Bool,
         hasLoadedURL: @escaping () -> Bool,
         onReload: @escaping (_ reason: String) -> Void,
+        onMemoryPressureTrim: (() -> Void)? = nil,
         scheduleAfter: ((_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem)? =
             nil,
         resignActiveGraceDelay: TimeInterval = GoofyPolicy.resignActiveReloadGraceDelay,
         checkHasUnsentDraft: ((@escaping (Bool) -> Void) -> Void)? = nil,
-        memoryFootprintMB: @escaping () -> Double? = { WebViewHelpers.currentMemoryFootprintMB() }
+        memoryFootprintMB: @escaping () -> Double? = { WebViewHelpers.currentMemoryFootprintMB() },
+        now: @escaping () -> Date = { Date() }
     ) {
         self.isLoginActive = isLoginActive
         self.isAppActive = isAppActive
         self.isInActiveCall = isInActiveCall
         self.hasLoadedURL = hasLoadedURL
         self.onReload = onReload
+        self.onMemoryPressureTrim = onMemoryPressureTrim
         self.scheduleAfter =
             scheduleAfter ?? { delay, work in
                 let item = DispatchWorkItem(block: work)
@@ -61,6 +72,7 @@ final class ReloadController {
         self.resignActiveGraceDelay = resignActiveGraceDelay
         self.checkHasUnsentDraft = checkHasUnsentDraft
         self.memoryFootprintMB = memoryFootprintMB
+        self.now = now
     }
 
     deinit {
@@ -68,6 +80,7 @@ final class ReloadController {
         pendingReloadWorkItem?.cancel()
         resignGraceWorkItem?.cancel()
         networkMonitor?.cancel()
+        memoryPressureSource?.cancel()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -93,12 +106,14 @@ final class ReloadController {
         )
 
         reloadTimer?.invalidate()
-        reloadTimer = Timer.scheduledTimer(
+        let timer = Timer.scheduledTimer(
             withTimeInterval: reloadInterval,
             repeats: true
         ) { [weak self] _ in
             self?.handleTimerFired()
         }
+        timer.tolerance = Self.reloadTimerToleranceInterval
+        reloadTimer = timer
 
         networkMonitor?.cancel()
         let monitor = NWPathMonitor()
@@ -110,6 +125,16 @@ final class ReloadController {
         }
         monitor.start(queue: DispatchQueue(label: "NetworkMonitor"))
         networkMonitor = monitor
+
+        memoryPressureSource?.cancel()
+        let pressureSource = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical], queue: .main)
+        pressureSource.setEventHandler { [weak self] in
+            self?.handleMemoryPressure()
+        }
+        pressureSource.resume()
+        memoryPressureSource = pressureSource
+
         let mem = memoryLogSuffix()
         WebViewHelpers.logger.info("ReloadController started\(mem, privacy: .public)")
     }
@@ -123,6 +148,8 @@ final class ReloadController {
         draftCheckGeneration &+= 1
         networkMonitor?.cancel()
         networkMonitor = nil
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -236,6 +263,30 @@ final class ReloadController {
         cancelResignGraceReload()
     }
 
+    func handleMemoryPressure() {
+        onMemoryPressureTrim?()
+        let elapsed = lastRecycleDate.map { now().timeIntervalSince($0) }
+        let active = isAppActive()
+        let inCall = isInActiveCall()
+        let loginActive = isLoginActive()
+        let mem = memoryLogSuffix()
+        if GoofyPolicy.shouldRecycleOnMemoryPressure(
+            isAppActive: active,
+            isInActiveCall: inCall,
+            isLoginActive: loginActive,
+            secondsSinceLastRecycle: elapsed
+        ) {
+            WebViewHelpers.logger.info(
+                "Memory pressure detected; scheduling background WebView recycle\(mem, privacy: .public)"
+            )
+            performReload(reason: "memory-pressure", bypassGuards: false)
+        } else {
+            WebViewHelpers.logger.info(
+                "Memory pressure detected; trimmed cache only (active=\(active, privacy: .public), call=\(inCall, privacy: .public))\(mem, privacy: .public)"
+            )
+        }
+    }
+
     private func cancelResignGraceReload() {
         resignGraceWorkItem?.cancel()
         resignGraceWorkItem = nil
@@ -317,6 +368,9 @@ final class ReloadController {
         cancelResignGraceReload()
         draftCheckGeneration &+= 1
         reloadPending = false
+        if GoofyPolicy.shouldRecycleWebViewOnReload(reason: reason) {
+            lastRecycleDate = now()
+        }
         onReload(reason)
         let mem = memoryLogSuffix()
         WebViewHelpers.logger.info(
