@@ -627,7 +627,8 @@ test("observe re-attaches when the grid element is removed", () => {
 
   env.setGridPresent(true);
   env.flushTimeouts();
-  assert.equal(env.observers.length, 3);
+  assert.equal(env.observers.length, 4);
+  assert.equal(env.observers[2].disconnected, true);
   assert.deepEqual(badges(env.messages), [
     { type: "badge", count: 1 },
     { type: "badge", count: 1 },
@@ -635,7 +636,7 @@ test("observe re-attaches when the grid element is removed", () => {
 
   handle.disconnect();
   assert.equal(env.observers[1].disconnected, true);
-  assert.equal(env.observers[2].disconnected, true);
+  assert.equal(env.observers[3].disconnected, true);
 });
 
 test("empty initial grid baselines on delayed first render before notifying on next message", () => {
@@ -767,12 +768,13 @@ test("observe retries when grid is initially missing and baselines once mounted"
     ],
   });
   const handle = env.goofy.init();
-  assert.equal(env.observers.length, 1);
+  assert.equal(env.observers.length, 2);
   assert.equal(env.timeouts.length, 1);
 
   env.setGridPresent(true);
   env.flushTimeouts();
-  assert.equal(env.observers.length, 2);
+  assert.equal(env.observers.length, 3);
+  assert.equal(env.observers[0].disconnected, true);
   assert.equal(notifications(env.messages).length, 0);
   assert.deepEqual(badges(env.messages), [{ type: "badge", count: 1 }]);
 
@@ -976,14 +978,15 @@ test("observe disconnect cancels pending debounced callback", () => {
 test("observe disconnect cancels pending retry timer when element is missing", () => {
   const env = createFakeEnvironment({ gridPresent: false });
   const handle = env.goofy.init();
-  assert.equal(env.observers.length, 1);
+  assert.equal(env.observers.length, 2);
   assert.equal(env.timeouts.length, 1);
 
   handle.disconnect();
   env.setGridPresent(true);
   env.flushTimeouts();
-  assert.equal(env.observers.length, 1);
+  assert.equal(env.observers.length, 2);
   assert.equal(env.observers[0].disconnected, true);
+  assert.equal(env.observers[1].disconnected, true);
 });
 
 test("observe cancels pending debounced callback when observed element is removed", () => {
@@ -1182,11 +1185,13 @@ test("observe handles repeated removals and re-attachments with default null cal
     env.flushTimeouts();
   }
 
-  assert.equal(env.observers.length, 3);
+  assert.equal(env.observers.length, 5);
   assert.equal(env.observers[0].disconnected, true);
   assert.equal(env.observers[1].disconnected, true);
-  assert.equal(env.observers[2].disconnected, false);
-  env.observers[2].fire();
+  assert.equal(env.observers[2].disconnected, true);
+  assert.equal(env.observers[3].disconnected, true);
+  assert.equal(env.observers[4].disconnected, false);
+  env.observers[4].fire();
   assert.equal(calls, 1);
   handle.disconnect();
 });
@@ -1556,7 +1561,7 @@ test("init click listener refreshes markSidebarHeader on navigation clicks and c
   });
 
   const handle = env.goofy.init();
-  assert.equal(env.getDocListenerCount(), 6);
+  assert.equal(env.getDocListenerCount(), 5);
   assert.equal(nextHeader.getAttribute("data-goofy-header"), null);
 
   // Clicking outside navigation does not schedule re-mark
@@ -1743,28 +1748,40 @@ test("setupWindowDrag triggers drag after 4px threshold, clears selection, handl
   });
 
   const handle = env.goofy.setupWindowDrag();
-  assert.equal(env.getDocListenerCount(), 4);
-  assert.equal(env.getWindowListenerCount(), 1);
+  assert.equal(env.getDocListenerCount(), 2);
+  assert.equal(env.getWindowListenerCount(), 0);
 
   const drags = () => env.messages.filter((m) => m.type === "startWindowDrag");
   const zooms = () => env.messages.filter((m) => m.type === "toggleWindowZoom");
 
-  // Small move (< 4px) does not trigger drag
+  // Small move (< 4px) attaches drag listeners while dragging, does not trigger drag
   env.dispatchDocEvent("mousedown", { button: 0, target: deadSpace, clientX: 100, clientY: 20 });
+  assert.equal(env.getDocListenerCount(), 4);
+  assert.equal(env.getWindowListenerCount(), 1);
   env.dispatchDocEvent("mousemove", { buttons: 1, clientX: 102, clientY: 22 });
   assert.equal(drags().length, 0);
 
-  // Move >= 4px triggers drag once and clears selection
+  // Move >= 4px triggers drag once, clears selection, and detaches drag listeners
   env.dispatchDocEvent("mousemove", { buttons: 1, clientX: 106, clientY: 20 });
+  assert.equal(env.getDocListenerCount(), 2);
+  assert.equal(env.getWindowListenerCount(), 0);
   env.dispatchDocEvent("mousemove", { buttons: 1, clientX: 120, clientY: 20 });
   assert.equal(drags().length, 1);
   assert.equal(env.getSelectionClearedCount(), 1);
 
-  // mouseup cancels pending drag
+  // mouseup cancels pending drag and detaches drag listeners
   env.dispatchDocEvent("mousedown", { button: 0, target: deadSpace, clientX: 100, clientY: 20 });
+  assert.equal(env.getDocListenerCount(), 4);
   env.dispatchDocEvent("mouseup", {});
+  assert.equal(env.getDocListenerCount(), 2);
+  assert.equal(env.getWindowListenerCount(), 0);
   env.dispatchDocEvent("mousemove", { buttons: 1, clientX: 140, clientY: 20 });
   assert.equal(drags().length, 1);
+
+  // mousedown on interactive button never attaches drag listeners
+  env.dispatchDocEvent("mousedown", { button: 0, target: buttonEl, clientX: 10, clientY: 10 });
+  assert.equal(env.getDocListenerCount(), 2);
+  assert.equal(env.getWindowListenerCount(), 0);
 
   // dblclick in top 56px dead space toggles zoom; lower or on button does not
   env.dispatchDocEvent("dblclick", { button: 0, target: deadSpace, clientX: 100, clientY: 24 });
@@ -1974,16 +1991,17 @@ test("observe uses stepped retry backoff by default and re-attaches when grid be
   env.flushTimeouts();
   assert.equal(env.timeouts.at(-1).ms, 3000);
 
-  // Mount visible grid -> attaches
+  // Mount visible grid -> attaches (index 0 was mountObserver, index 1 is contentObserver)
   currentGrids = [hiddenGrid, visibleGrid];
   env.flushTimeouts();
-  assert.equal(env.observers.length, 1);
+  assert.equal(env.observers.length, 2);
+  assert.equal(env.observers[0].disconnected, true);
 
   // Hide the attached grid (still in DOM) -> removal interval detaches and re-attaches
   styles.set(visibleGrid, { display: "none" });
   currentGrids = [visibleGrid];
   env.runIntervals();
-  assert.equal(env.observers[0].disconnected, true);
+  assert.equal(env.observers[1].disconnected, true);
 
   handle.disconnect();
 });
@@ -2965,4 +2983,98 @@ test("observeSidebarHeader deduplicates click refresh bursts without starving ea
   assert.equal(env.timeouts.filter((t) => !t.cleared).length, 3);
   handle.disconnect();
   assert.equal(env.timeouts.filter((t) => !t.cleared).length, 0);
+});
+
+test("observe attaches immediately via mountObserver on DOM mount and skips visibility layout checks while hidden", () => {
+  let layoutReads = 0;
+  let visible = true;
+  const grid = {
+    getBoundingClientRect() {
+      layoutReads += 1;
+      return visible
+        ? { left: 0, top: 0, width: 320, height: 600 }
+        : { left: 0, top: 0, width: 0, height: 0 };
+    },
+  };
+  let grids = [];
+  let inDom = true;
+
+  const env = createFakeEnvironment({
+    allElements: {
+      get '[role="navigation"] [role="grid"]'() {
+        return grids;
+      },
+    },
+    contains: (el) => inDom && el === grid,
+    enableEvents: true,
+    hidden: false,
+  });
+
+  let setupCount = 0;
+  const handle = env.goofy.observe('[role="navigation"] [role="grid"]', () => {}, {
+    onSetup: () => {
+      setupCount += 1;
+    },
+  });
+
+  // Waiting via mountObserver + fallback timer
+  assert.equal(setupCount, 0);
+  assert.equal(env.observers.length, 1);
+  const mountObs = env.observers[0];
+  assert.equal(mountObs.disconnected, false);
+  assert.equal(env.timeouts.filter((t) => !t.cleared).length, 1);
+
+  // DOM mounts grid -> mountObserver attaches immediately without waiting for timeout
+  grids = [grid];
+  mountObs.fire();
+  assert.equal(setupCount, 1);
+  assert.equal(mountObs.disconnected, true);
+  assert.equal(env.timeouts.filter((t) => !t.cleared).length, 0);
+
+  // When document.hidden is true, removalTimer checks document.contains only (0 layout reads)
+  env.setHidden(true);
+  const readsBeforeHidden = layoutReads;
+  env.runIntervals();
+  env.runIntervals();
+  assert.equal(layoutReads, readsBeforeHidden);
+
+  // When unhidden and element became display:none, visibilitychange immediately re-attaches
+  visible = false;
+  env.setHidden(false);
+  env.dispatchDocEvent("visibilitychange", {});
+  assert.ok(layoutReads > readsBeforeHidden);
+  assert.equal(env.observers[1].disconnected, true);
+
+  handle.disconnect();
+  assert.equal(env.getDocListenerCount(), 0);
+});
+
+test("init grid mutations update badge and notifications without re-running markSidebarHeader", () => {
+  const env = createFakeEnvironment({
+    threads: [{ href: "/messages/t/1", name: "Alice", snippet: "hi", unread: false }],
+  });
+
+  let markCalls = 0;
+  const origMark = env.goofy.markSidebarHeader.bind(env.goofy);
+  env.goofy.markSidebarHeader = () => {
+    markCalls += 1;
+    return origMark();
+  };
+
+  const handle = env.goofy.init();
+  const callsAfterInit = markCalls;
+  assert.ok(callsAfterInit >= 1);
+
+  // Grid text/timestamp mutation runs message/badge check without triggering markSidebarHeader again
+  env.setThreads([{ href: "/messages/t/1", name: "Alice", snippet: "new ping", unread: true }]);
+  env.observers[0].fire();
+  env.flushTimeouts();
+  assert.equal(markCalls, callsAfterInit);
+  assert.equal(notifications(env.messages).length, 1);
+  assert.deepEqual(badges(env.messages), [
+    { type: "badge", count: 0 },
+    { type: "badge", count: 1 },
+  ]);
+
+  handle.disconnect();
 });

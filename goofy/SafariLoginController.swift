@@ -25,7 +25,9 @@ class SafariLoginController: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         onComplete = completion
 
         let configuration = WKWebViewConfiguration()
-        configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        if WebViewHelpers.isDeveloperExtrasEnabled {
+            configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        }
 
         // Use the same Safari user agent
         let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -116,6 +118,11 @@ class SafariLoginController: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         window?.delegate = nil
         loginWebView?.navigationDelegate = nil
         loginWebView?.uiDelegate = nil
+        loginWebView?.stopLoading()
+        if let blankURL = URL(string: "about:blank") {
+            loginWebView?.load(URLRequest(url: blankURL))
+        }
+        window?.contentView = nil
         loginWindow = nil
         loginWebView = nil
         if succeeded {

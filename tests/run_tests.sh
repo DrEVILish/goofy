@@ -19,8 +19,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 
   echo "Running macOS WebKit/AppKit integration tests..."
   swiftc -parse-as-library -swift-version 5 \
-    -framework AVFoundation -framework Cocoa -framework Network -framework UserNotifications -framework WebKit \
-    goofy/GoofyPolicy.swift goofy/WebViewHelpers.swift goofy/VerticalTrafficLightsView.swift goofy/ReloadController.swift goofy/WindowChromeController.swift goofy/SafariLoginController.swift goofy/CallWindowController.swift goofy/ViewController.swift \
+    -framework AVFoundation -framework Cocoa -framework Network -framework Security -framework UserNotifications -framework WebKit \
+    goofy/GoofyPolicy.swift goofy/WebViewHelpers.swift goofy/GitHubUpdater.swift goofy/VerticalTrafficLightsView.swift goofy/ReloadController.swift goofy/WindowChromeController.swift goofy/SafariLoginController.swift goofy/CallWindowController.swift goofy/ViewController.swift \
     tests/WebKitIntegrationTests.swift \
     -o "$WEBKIT_BIN"
   "$WEBKIT_BIN" "$REPO_DIR"

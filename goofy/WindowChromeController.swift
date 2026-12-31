@@ -11,14 +11,29 @@ import os
 import WebKit
 
 final class WindowChromeController: NSObject {
+    static let lastThemeColorKey = "LastThemeBackgroundColor"
+
     let trafficLightsView = VerticalTrafficLightsView(frame: .zero)
 
     private var themeBackgroundColor: NSColor?
+    private var lastPersistedThemeColor: String?
     nonisolated(unsafe) private var mouseEventMonitor: Any?
     private var lastLeftMouseDownEvent: NSEvent?
     private weak var window: NSWindow?
     private weak var webView: WKWebView?
     private var currentZoomLevel: () -> CGFloat = { 1.0 }
+
+    override init() {
+        super.init()
+        if let savedColor = UserDefaults.standard.string(forKey: Self.lastThemeColorKey),
+            let parsed = GoofyPolicy.parseCSSColor(savedColor)
+        {
+            themeBackgroundColor = NSColor(
+                srgbRed: parsed.red, green: parsed.green, blue: parsed.blue, alpha: 1.0)
+            trafficLightsView.isDarkSurface = parsed.isDark
+            lastPersistedThemeColor = savedColor
+        }
+    }
 
     static func shouldAcceptMouseDownForDrag(
         clickCount: Int, modifierFlags: NSEvent.ModifierFlags
@@ -43,22 +58,29 @@ final class WindowChromeController: NSObject {
         self.currentZoomLevel = zoomLevelProvider
 
         webView.translatesAutoresizingMaskIntoConstraints = false
-        containerView.addSubview(webView)
+        webView.underPageBackgroundColor = themeBackgroundColor ?? .windowBackgroundColor
 
-        trafficLightsView.translatesAutoresizingMaskIntoConstraints = false
-        containerView.addSubview(trafficLightsView)
+        if trafficLightsView.superview === containerView {
+            containerView.addSubview(webView, positioned: .below, relativeTo: trafficLightsView)
+        } else {
+            containerView.addSubview(webView)
+            trafficLightsView.translatesAutoresizingMaskIntoConstraints = false
+            containerView.addSubview(trafficLightsView)
+            NSLayoutConstraint.activate([
+                trafficLightsView.topAnchor.constraint(equalTo: containerView.topAnchor),
+                trafficLightsView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+                trafficLightsView.widthAnchor.constraint(
+                    equalToConstant: VerticalTrafficLightsView.viewWidth),
+                trafficLightsView.heightAnchor.constraint(
+                    equalToConstant: VerticalTrafficLightsView.viewHeight),
+            ])
+        }
 
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: containerView.topAnchor),
             webView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-            trafficLightsView.topAnchor.constraint(equalTo: containerView.topAnchor),
-            trafficLightsView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
-            trafficLightsView.widthAnchor.constraint(
-                equalToConstant: VerticalTrafficLightsView.viewWidth),
-            trafficLightsView.heightAnchor.constraint(
-                equalToConstant: VerticalTrafficLightsView.viewHeight),
         ])
     }
 
@@ -141,7 +163,7 @@ final class WindowChromeController: NSObject {
     }
 
     @discardableResult
-    func applyTheme(backgroundColor: String) -> Bool {
+    func applyTheme(backgroundColor: String, persist: Bool = true) -> Bool {
         guard let parsed = GoofyPolicy.parseCSSColor(backgroundColor) else { return false }
         let color = NSColor(
             srgbRed: parsed.red, green: parsed.green, blue: parsed.blue, alpha: 1.0)
@@ -149,6 +171,10 @@ final class WindowChromeController: NSObject {
         webView?.underPageBackgroundColor = color
         window?.backgroundColor = color
         trafficLightsView.isDarkSurface = parsed.isDark
+        if persist && lastPersistedThemeColor != backgroundColor {
+            lastPersistedThemeColor = backgroundColor
+            UserDefaults.standard.set(backgroundColor, forKey: Self.lastThemeColorKey)
+        }
         WebViewHelpers.logger.info(
             "Applied theme background color: \(backgroundColor, privacy: .public)")
         return true

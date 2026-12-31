@@ -142,10 +142,33 @@ window.__GOOFY = {
     const retryBackoff = [250, 500, 1000, 3000];
     let retryAttempt = 0;
     let contentObserver = null;
+    let mountObserver = null;
+    let visibilityHandler = null;
     let removalTimer = null;
     let retryTimer = null;
     let debounceTimer = null;
     let stopped = false;
+
+    const disconnectMountObserver = () => {
+      if (mountObserver) {
+        mountObserver.disconnect();
+        mountObserver = null;
+      }
+    };
+
+    const removeVisibilityListener = () => {
+      if (
+        visibilityHandler &&
+        typeof document.removeEventListener === "function"
+      ) {
+        document.removeEventListener(
+          "visibilitychange",
+          visibilityHandler,
+          false,
+        );
+      }
+      visibilityHandler = null;
+    };
 
     const clearTimers = () => {
       if (retryTimer !== null) {
@@ -179,6 +202,21 @@ window.__GOOFY = {
       if (stopped) return;
       const element = this.findVisibleElement(selector);
       if (!element) {
+        const mountRoot = document.body || document.documentElement;
+        if (!mountObserver && mountRoot && typeof MutationObserver === "function") {
+          mountObserver = new MutationObserver(() => {
+            if (stopped) return;
+            if (this.findVisibleElement(selector)) {
+              disconnectMountObserver();
+              if (retryTimer !== null) {
+                clearTimeout(retryTimer);
+                retryTimer = null;
+              }
+              setup();
+            }
+          });
+          mountObserver.observe(mountRoot, { childList: true, subtree: true });
+        }
         const delay =
           typeof retryInterval === "number"
             ? retryInterval
@@ -192,6 +230,7 @@ window.__GOOFY = {
         return;
       }
 
+      disconnectMountObserver();
       retryAttempt = 0;
       this.log(`observe(${selector}): attached`);
       if (onSetup) onSetup(element);
@@ -200,15 +239,33 @@ window.__GOOFY = {
       contentObserver = new MutationObserver(() => triggerCallback(element));
       contentObserver.observe(element, { subtree, childList, characterData });
 
+      const reattach = () => {
+        this.log(`observe(${selector}): removed or hidden, re-attaching`);
+        clearTimers();
+        removeVisibilityListener();
+        contentObserver?.disconnect();
+        contentObserver = null;
+        if (onRemove) onRemove();
+        setup();
+      };
+
+      removeVisibilityListener();
+      if (typeof document.addEventListener === "function") {
+        visibilityHandler = () => {
+          if (stopped || document.hidden) return;
+          if (!document.contains(element) || !this.isElementVisible(element)) {
+            reattach();
+          }
+        };
+        document.addEventListener("visibilitychange", visibilityHandler, false);
+      }
+
       if (removalTimer !== null) clearInterval(removalTimer);
       removalTimer = setInterval(() => {
-        if (!document.contains(element) || !this.isElementVisible(element)) {
-          this.log(`observe(${selector}): removed or hidden, re-attaching`);
-          clearTimers();
-          contentObserver?.disconnect();
-          contentObserver = null;
-          if (onRemove) onRemove();
-          setup();
+        const removed = !document.contains(element);
+        const hidden = !removed && !document.hidden && !this.isElementVisible(element);
+        if (removed || hidden) {
+          reattach();
         }
       }, removalCheckInterval);
     };
@@ -219,6 +276,8 @@ window.__GOOFY = {
       disconnect: () => {
         stopped = true;
         clearTimers();
+        disconnectMountObserver();
+        removeVisibilityListener();
         contentObserver?.disconnect();
         contentObserver = null;
       },
@@ -715,6 +774,20 @@ window.__GOOFY = {
       }
     }
 
+    const addOutermostControl = (set, control) => {
+      if (
+        Array.from(set).some((t) => this.isDescendantOrSelf(t, control))
+      ) {
+        return;
+      }
+      for (const existing of Array.from(set)) {
+        if (this.isDescendantOrSelf(control, existing)) {
+          set.delete(existing);
+        }
+      }
+      set.add(control);
+    };
+
     const dialogLightboxTargets = new Set();
     for (const dialog of this.getVisibleTopLeftDialogs()) {
       const dialogControls = this.queryAll(
@@ -765,19 +838,7 @@ window.__GOOFY = {
             continue;
           }
         }
-        if (
-          Array.from(dialogLightboxTargets).some((t) =>
-            this.isDescendantOrSelf(t, control),
-          )
-        ) {
-          continue;
-        }
-        for (const existing of Array.from(dialogLightboxTargets)) {
-          if (this.isDescendantOrSelf(control, existing)) {
-            dialogLightboxTargets.delete(existing);
-          }
-        }
-        dialogLightboxTargets.add(control);
+        addOutermostControl(dialogLightboxTargets, control);
       }
     }
 
@@ -837,19 +898,7 @@ window.__GOOFY = {
             if (!(Number.isFinite(padLeft) && padLeft > 0)) continue;
           }
 
-          if (
-            Array.from(lightboxTargets).some((t) =>
-              this.isDescendantOrSelf(t, control),
-            )
-          ) {
-            continue;
-          }
-          for (const existing of Array.from(lightboxTargets)) {
-            if (this.isDescendantOrSelf(control, existing)) {
-              lightboxTargets.delete(existing);
-            }
-          }
-          lightboxTargets.add(control);
+          addOutermostControl(lightboxTargets, control);
         }
       }
     }
@@ -1182,27 +1231,57 @@ window.__GOOFY = {
     }
 
     let pendingDrag = null;
+    let dragListenersAttached = false;
+
+    const detachDragListeners = () => {
+      if (!dragListenersAttached) return;
+      dragListenersAttached = false;
+      if (typeof document.removeEventListener === "function") {
+        document.removeEventListener("mousemove", onMouseMove, false);
+        document.removeEventListener("mouseup", onMouseUp, false);
+      }
+      if (typeof window.removeEventListener === "function") {
+        window.removeEventListener("blur", onBlur, false);
+      }
+    };
+
+    const attachDragListeners = () => {
+      if (dragListenersAttached) return;
+      dragListenersAttached = true;
+      document.addEventListener("mousemove", onMouseMove, false);
+      document.addEventListener("mouseup", onMouseUp, false);
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("blur", onBlur, false);
+      }
+    };
 
     const onMouseDown = (event) => {
+      detachDragListeners();
       pendingDrag = null;
       if (this.isDraggableDeadSpace(event)) {
         pendingDrag = {
           startX: event.clientX ?? 0,
           startY: event.clientY ?? 0,
         };
+        attachDragListeners();
       }
     };
 
     const onMouseMove = (event) => {
-      if (!pendingDrag) return;
+      if (!pendingDrag) {
+        detachDragListeners();
+        return;
+      }
       if (typeof event.buttons === "number" && (event.buttons & 1) === 0) {
         pendingDrag = null;
+        detachDragListeners();
         return;
       }
       const dx = (event.clientX ?? 0) - pendingDrag.startX;
       const dy = (event.clientY ?? 0) - pendingDrag.startY;
       if (dx * dx + dy * dy >= 16) {
         pendingDrag = null;
+        detachDragListeners();
         window.getSelection?.()?.removeAllRanges?.();
         this.postToNative({ type: "startWindowDrag" });
       }
@@ -1210,10 +1289,12 @@ window.__GOOFY = {
 
     const onMouseUp = () => {
       pendingDrag = null;
+      detachDragListeners();
     };
 
     const onBlur = () => {
       pendingDrag = null;
+      detachDragListeners();
     };
 
     const onDblClick = (event) => {
@@ -1227,24 +1308,15 @@ window.__GOOFY = {
     };
 
     document.addEventListener("mousedown", onMouseDown, false);
-    document.addEventListener("mousemove", onMouseMove, false);
-    document.addEventListener("mouseup", onMouseUp, false);
     document.addEventListener("dblclick", onDblClick, false);
-    if (typeof window.addEventListener === "function") {
-      window.addEventListener("blur", onBlur, false);
-    }
 
     return {
       disconnect: () => {
         pendingDrag = null;
+        detachDragListeners();
         if (typeof document.removeEventListener === "function") {
           document.removeEventListener("mousedown", onMouseDown, false);
-          document.removeEventListener("mousemove", onMouseMove, false);
-          document.removeEventListener("mouseup", onMouseUp, false);
           document.removeEventListener("dblclick", onDblClick, false);
-        }
-        if (typeof window.removeEventListener === "function") {
-          window.removeEventListener("blur", onBlur, false);
         }
       },
     };
@@ -1496,7 +1568,6 @@ window.__GOOFY = {
     const headerHandle = this.observeSidebarHeader();
 
     const gridHandle = this.observe('[role="navigation"] [role="grid"]', (element) => {
-      this.markSidebarHeader();
       const unreadCount = this.checkForNewMessages(element);
       this.updateBadgeCount(element, unreadCount);
     }, {

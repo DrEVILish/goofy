@@ -336,6 +336,147 @@ enum GoofyPolicy {
         reason == "timer" || reason == "deferred-background"
     }
 
+    nonisolated static func shouldRecycleWebViewOnReload(reason: String) -> Bool {
+        reason == "timer" || reason == "deferred-background"
+    }
+
+    nonisolated struct SemanticVersion: Equatable, Comparable, Sendable {
+        let major: Int
+        let minor: Int
+        let patch: Int
+
+        init(major: Int, minor: Int, patch: Int) {
+            self.major = major
+            self.minor = minor
+            self.patch = patch
+        }
+
+        static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
+            if lhs.major != rhs.major { return lhs.major < rhs.major }
+            if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+            return lhs.patch < rhs.patch
+        }
+    }
+
+    nonisolated struct ReleaseAsset: Equatable, Sendable {
+        let name: String
+        let downloadURL: URL
+
+        init(name: String, downloadURL: URL) {
+            self.name = name
+            self.downloadURL = downloadURL
+        }
+    }
+
+    nonisolated struct GitHubRelease: Equatable, Sendable {
+        let tagName: String
+        let version: SemanticVersion
+        let isDraft: Bool
+        let isPrerelease: Bool
+        let assets: [ReleaseAsset]
+
+        init(
+            tagName: String,
+            version: SemanticVersion,
+            isDraft: Bool,
+            isPrerelease: Bool,
+            assets: [ReleaseAsset]
+        ) {
+            self.tagName = tagName
+            self.version = version
+            self.isDraft = isDraft
+            self.isPrerelease = isPrerelease
+            self.assets = assets
+        }
+    }
+
+    nonisolated static func parseSemanticVersion(_ raw: String) -> SemanticVersion? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed.removeFirst()
+        }
+        guard !trimmed.isEmpty, !trimmed.contains("-"), !trimmed.contains("+") else {
+            return nil
+        }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2 || parts.count == 3 else { return nil }
+        var nums: [Int] = []
+        for part in parts {
+            guard !part.isEmpty,
+                part.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+                let value = Int(part)
+            else {
+                return nil
+            }
+            nums.append(value)
+        }
+        return SemanticVersion(
+            major: nums[0],
+            minor: nums[1],
+            patch: nums.count == 3 ? nums[2] : 0
+        )
+    }
+
+    nonisolated static func parseGitHubReleases(from data: Data) throws -> [GitHubRelease] {
+        guard let rawList = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        var releases: [GitHubRelease] = []
+        for item in rawList {
+            guard let tagName = item["tag_name"] as? String,
+                let version = parseSemanticVersion(tagName)
+            else {
+                continue
+            }
+            let isDraft = item["draft"] as? Bool ?? false
+            let isPrerelease = item["prerelease"] as? Bool ?? false
+            let rawAssets = item["assets"] as? [[String: Any]] ?? []
+            var assets: [ReleaseAsset] = []
+            for rawAsset in rawAssets {
+                if let name = rawAsset["name"] as? String,
+                    let urlString = rawAsset["browser_download_url"] as? String,
+                    let url = URL(string: urlString)
+                {
+                    assets.append(ReleaseAsset(name: name, downloadURL: url))
+                }
+            }
+            releases.append(
+                GitHubRelease(
+                    tagName: tagName,
+                    version: version,
+                    isDraft: isDraft,
+                    isPrerelease: isPrerelease,
+                    assets: assets
+                ))
+        }
+        return releases
+    }
+
+    nonisolated static func selectUpdateAsset(
+        from releases: [GitHubRelease],
+        currentVersion: SemanticVersion,
+        releasePrefix: String
+    ) -> (release: GitHubRelease, asset: ReleaseAsset)? {
+        let lowerPrefix = releasePrefix.lowercased()
+        let eligible = releases
+            .filter { !$0.isDraft && !$0.isPrerelease && $0.version > currentVersion }
+            .sorted { $0.version > $1.version }
+
+        for release in eligible {
+            if let asset = release.assets.first(where: { asset in
+                let lowerName = asset.name.lowercased()
+                return lowerName.hasPrefix(lowerPrefix)
+                    && lowerName.hasSuffix(".zip")
+                    && isHTTPS(asset.downloadURL)
+                    && hostMatches(
+                        asset.downloadURL.host, domains: ["github.com", "githubusercontent.com"])
+            }) {
+                return (release, asset)
+            }
+        }
+        return nil
+    }
+
     nonisolated static func shouldReloadCurrentURLInPlace(_ url: URL?) -> Bool {
         guard let url, isHTTPS(url), hostMatches(url.host, domains: ["facebook.com"]) else {
             return false

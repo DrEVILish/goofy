@@ -118,9 +118,20 @@ class ViewController: NSViewController {
 
     // MARK: - WebView Setup
 
+    private static let defaultMessengerURL = URL(string: "https://www.facebook.com/messages/")!
+
     private func setupWebView() {
+        webView = makeWebView(isFullScreen: false)
+        chromeController.install(in: view, webView: webView) { [weak self] in
+            self?.zoomLevel ?? 1.0
+        }
+    }
+
+    private func makeWebView(isFullScreen: Bool) -> GoofyWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        if WebViewHelpers.isDeveloperExtrasEnabled {
+            configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        }
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
         let userContentController = WKUserContentController()
@@ -139,7 +150,7 @@ class ViewController: NSViewController {
                 .replacingOccurrences(of: "$", with: "\\$")
             let initialInsetJS: String
             if let inset = GoofyPolicy.trafficLightsHeaderInsetCSS(
-                zoomLevel: Double(zoomLevel), isFullScreen: false)
+                zoomLevel: Double(zoomLevel), isFullScreen: isFullScreen)
             {
                 initialInsetJS =
                     "document.documentElement.style.setProperty('--goofy-traffic-lights-inset', '\(inset)');"
@@ -152,6 +163,7 @@ class ViewController: NSViewController {
                         const style = document.createElement('style');
                         style.textContent = `\(escapedCSS)`;
                         (document.head || document.documentElement).appendChild(style);
+                        document.documentElement.classList.toggle('goofy-fullscreen', \(isFullScreen ? "true" : "false"));
                         \(initialInsetJS)
                     })();
                     """,
@@ -178,22 +190,50 @@ class ViewController: NSViewController {
         configuration.userContentController = userContentController
 
         // Create WebView
-        webView = GoofyWebView(frame: view.bounds, configuration: configuration)
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.underPageBackgroundColor = .windowBackgroundColor
-
-        webView.allowsBackForwardNavigationGestures = true
+        let newWebView = GoofyWebView(frame: view.bounds, configuration: configuration)
+        newWebView.translatesAutoresizingMaskIntoConstraints = false
+        newWebView.navigationDelegate = self
+        newWebView.uiDelegate = self
+        newWebView.allowsBackForwardNavigationGestures = true
 
         // Set custom user agent to appear as Safari
-        webView.customUserAgent = WebViewHelpers.safariUserAgent
+        newWebView.customUserAgent = WebViewHelpers.safariUserAgent
+        newWebView.pageZoom = zoomLevel
+        return newWebView
+    }
 
-        webView.pageZoom = zoomLevel
+    private func tearDownWebView(_ oldWebView: GoofyWebView) {
+        oldWebView.navigationDelegate = nil
+        oldWebView.uiDelegate = nil
+        oldWebView.stopLoading()
+        let ucc = oldWebView.configuration.userContentController
+        ucc.removeScriptMessageHandler(forName: messageHandlerName, contentWorld: .defaultClient)
+        ucc.removeAllUserScripts()
+        oldWebView.removeFromSuperview()
+    }
 
-        chromeController.install(in: view, webView: webView) { [weak self] in
+    func recycleWebView(loading url: URL, clearMemoryCache: Bool = true) {
+        let isFullScreen = view.window?.styleMask.contains(.fullScreen) ?? false
+        if let oldWebView = webView {
+            tearDownWebView(oldWebView)
+        }
+        let newWebView = makeWebView(isFullScreen: isFullScreen)
+        webView = newWebView
+        chromeController.install(in: view, webView: newWebView) { [weak self] in
             self?.zoomLevel ?? 1.0
         }
+        chromeController.applyLayoutToWebView(isFullScreen: isFullScreen)
+
+        if clearMemoryCache {
+            // Trim RAM-only WebKit memory cache without touching cookies, E2EE IndexedDB, or disk cache
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: [WKWebsiteDataTypeMemoryCache],
+                modifiedSince: .distantPast
+            ) {}
+        }
+
+        WebViewHelpers.logger.info("Recycled WKWebView to reclaim WebContent memory")
+        newWebView.load(URLRequest(url: url))
     }
 
     private func setupReloadController() {
@@ -201,9 +241,15 @@ class ViewController: NSViewController {
             isLoginActive: { [weak self] in self?.safariLoginController != nil },
             isInActiveCall: { [weak self] in self?.isInActiveCall ?? false },
             hasLoadedURL: { [weak self] in self?.webView.url != nil },
-            onReload: { [weak self] _ in
+            onReload: { [weak self] reason in
                 guard let self else { return }
-                if GoofyPolicy.shouldReloadCurrentURLInPlace(self.webView.url) {
+                if GoofyPolicy.shouldRecycleWebViewOnReload(reason: reason) {
+                    let targetURL =
+                        GoofyPolicy.shouldReloadCurrentURLInPlace(self.webView.url)
+                        ? (self.webView.url ?? Self.defaultMessengerURL)
+                        : Self.defaultMessengerURL
+                    self.recycleWebView(loading: targetURL)
+                } else if GoofyPolicy.shouldReloadCurrentURLInPlace(self.webView.url) {
                     self.webView.reload()
                 } else {
                     self.loadMessenger()
@@ -230,8 +276,7 @@ class ViewController: NSViewController {
     }
 
     private func loadMessenger() {
-        guard let url = URL(string: "https://www.facebook.com/messages/") else { return }
-        let request = URLRequest(url: url)
+        let request = URLRequest(url: Self.defaultMessengerURL)
         webView.load(request)
     }
 

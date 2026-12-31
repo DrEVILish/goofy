@@ -13,6 +13,15 @@ import WebKit
 
 enum WebViewHelpers {
     static let logger = Logger(subsystem: "cc.buechele.Goofy", category: "app")
+    static let developerExtrasEnabledKey = "DeveloperExtrasEnabled"
+
+    static var isDeveloperExtrasEnabled: Bool {
+        #if DEBUG
+            return true
+        #else
+            return UserDefaults.standard.bool(forKey: developerExtrasEnabledKey)
+        #endif
+    }
 
     static func currentMemoryFootprintMB() -> Double? {
         var info = task_vm_info_data_t()

@@ -1214,6 +1214,138 @@ enum GoofyPolicyTests {
         expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: "process-terminated-0"), false, "process-terminated-0 bypasses draft check")
         expectEqual(GoofyPolicy.shouldCheckUnsentDraftBeforeReload(reason: ""), false, "empty reason bypasses draft check")
 
+        // shouldRecycleWebViewOnReload
+        expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "timer"), true, "timer recycles WKWebView")
+        expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "deferred-background"), true, "deferred-background recycles WKWebView")
+        expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "manual"), false, "manual reload stays in place")
+        expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "wake"), false, "wake reload stays in place")
+        expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "network-restored"), false, "network-restored stays in place")
+        expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "retry-0"), false, "retry stays in place")
+        expectEqual(GoofyPolicy.shouldRecycleWebViewOnReload(reason: "process-terminated-0"), false, "process recovery stays in place")
+
+        // parseSemanticVersion & SemanticVersion ordering
+        expectEqual(
+            GoofyPolicy.parseSemanticVersion("4.0.156"),
+            GoofyPolicy.SemanticVersion(major: 4, minor: 0, patch: 156),
+            "parse 3-part version"
+        )
+        expectEqual(
+            GoofyPolicy.parseSemanticVersion("v4.0.157"),
+            GoofyPolicy.SemanticVersion(major: 4, minor: 0, patch: 157),
+            "parse leading lowercase v"
+        )
+        expectEqual(
+            GoofyPolicy.parseSemanticVersion("V4.1"),
+            GoofyPolicy.SemanticVersion(major: 4, minor: 1, patch: 0),
+            "parse 2-part version with leading V"
+        )
+        expectEqual(GoofyPolicy.parseSemanticVersion("4.0.157-beta.1"), nil, "prerelease suffix rejected")
+        expectEqual(GoofyPolicy.parseSemanticVersion("4.0.157+build1"), nil, "build metadata rejected")
+        expectEqual(GoofyPolicy.parseSemanticVersion("4"), nil, "single number rejected")
+        expectEqual(GoofyPolicy.parseSemanticVersion("4.0.1.2"), nil, "4-part version rejected")
+        expectEqual(GoofyPolicy.parseSemanticVersion("4.0.abc"), nil, "non-numeric patch rejected")
+        expectEqual(GoofyPolicy.parseSemanticVersion(""), nil, "empty version rejected")
+        expectEqual(
+            GoofyPolicy.SemanticVersion(major: 4, minor: 0, patch: 99)
+                < GoofyPolicy.SemanticVersion(major: 4, minor: 0, patch: 100),
+            true,
+            "numeric patch ordering 99 < 100"
+        )
+        expectEqual(
+            GoofyPolicy.SemanticVersion(major: 4, minor: 0, patch: 999)
+                < GoofyPolicy.SemanticVersion(major: 4, minor: 1, patch: 0),
+            true,
+            "minor bump beats higher patch"
+        )
+        expectEqual(
+            GoofyPolicy.SemanticVersion(major: 4, minor: 9, patch: 9)
+                < GoofyPolicy.SemanticVersion(major: 5, minor: 0, patch: 0),
+            true,
+            "major bump beats higher minor"
+        )
+
+        // parseGitHubReleases & selectUpdateAsset
+        let sampleJSON = Data(
+            """
+            [
+              {
+                "tag_name": "4.0.159",
+                "draft": true,
+                "prerelease": false,
+                "assets": [
+                  {"name": "Goofy-4.0.159.zip", "browser_download_url": "https://github.com/DrEVILish/goofy/releases/download/4.0.159/Goofy-4.0.159.zip"}
+                ]
+              },
+              {
+                "tag_name": "4.0.158",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                  {"name": "Goofy-4.0.158.zip", "browser_download_url": "https://github.com/DrEVILish/goofy/releases/download/4.0.158/Goofy-4.0.158.zip"}
+                ]
+              },
+              {
+                "tag_name": "4.0.157",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                  {"name": "Goofy-4.0.157.dmg", "browser_download_url": "https://github.com/DrEVILish/goofy/releases/download/4.0.157/Goofy-4.0.157.dmg"},
+                  {"name": "Goofy-4.0.157.zip", "browser_download_url": "https://evil.example.com/Goofy-4.0.157.zip"},
+                  {"name": "Goofy-4.0.157.zip", "browser_download_url": "https://objects.githubusercontent.com/Goofy-4.0.157.zip"}
+                ]
+              },
+              {
+                "tag_name": "v4.0.156",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                  {"name": "Goofy-4.0.156.zip", "browser_download_url": "https://github.com/DrEVILish/goofy/releases/download/4.0.156/Goofy-4.0.156.zip"}
+                ]
+              }
+            ]
+            """.utf8
+        )
+        let parsedReleases = (try? GoofyPolicy.parseGitHubReleases(from: sampleJSON)) ?? []
+        expectEqual(parsedReleases.count, 4, "parsed 4 releases from GitHub JSON")
+
+        let current156 = GoofyPolicy.SemanticVersion(major: 4, minor: 0, patch: 156)
+        let selected = GoofyPolicy.selectUpdateAsset(
+            from: parsedReleases, currentVersion: current156, releasePrefix: "Goofy")
+        expectEqual(selected?.release.tagName, "4.0.157", "selects newest non-draft non-prerelease version")
+        expectEqual(
+            selected?.asset.downloadURL.absoluteString,
+            "https://objects.githubusercontent.com/Goofy-4.0.157.zip",
+            "skips dmg and non-GitHub spoofed asset URLs"
+        )
+
+        let current157 = GoofyPolicy.SemanticVersion(major: 4, minor: 0, patch: 157)
+        let alreadyUpToDate = GoofyPolicy.selectUpdateAsset(
+            from: parsedReleases, currentVersion: current157, releasePrefix: "Goofy")
+        expectEqual(alreadyUpToDate == nil, true, "returns nil when already on latest stable version")
+
+        let wrongPrefix = GoofyPolicy.selectUpdateAsset(
+            from: parsedReleases, currentVersion: current156, releasePrefix: "OtherApp")
+        expectEqual(wrongPrefix == nil, true, "returns nil when no asset matches releasePrefix")
+
+        let httpRelease = GoofyPolicy.GitHubRelease(
+            tagName: "4.0.200",
+            version: GoofyPolicy.SemanticVersion(major: 4, minor: 0, patch: 200),
+            isDraft: false,
+            isPrerelease: false,
+            assets: [
+                GoofyPolicy.ReleaseAsset(
+                    name: "Goofy-4.0.200.zip",
+                    downloadURL: url("http://github.com/DrEVILish/goofy/releases/download/4.0.200/Goofy-4.0.200.zip")
+                )
+            ]
+        )
+        expectEqual(
+            GoofyPolicy.selectUpdateAsset(
+                from: [httpRelease], currentVersion: current156, releasePrefix: "Goofy") == nil,
+            true,
+            "rejects non-HTTPS download URLs"
+        )
+
         print("GoofyPolicyTests: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)

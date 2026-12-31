@@ -646,6 +646,18 @@ enum WebKitIntegrationTests {
     }
 
     static func testWindowChromeControllerThemeAndDragGuard() {
+        let defaults = UserDefaults.standard
+        let themeKey = WindowChromeController.lastThemeColorKey
+        let prevTheme = defaults.object(forKey: themeKey)
+        defer {
+            if let prevTheme {
+                defaults.set(prevTheme, forKey: themeKey)
+            } else {
+                defaults.removeObject(forKey: themeKey)
+            }
+        }
+        defaults.removeObject(forKey: themeKey)
+
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -667,8 +679,15 @@ enum WebKitIntegrationTests {
         expectTrue(window.toolbar == nil, "chrome clears toolbar")
         expectTrue(chrome.applyTheme(backgroundColor: "rgb(37, 39, 40)"), "dark theme applied")
         expectTrue(chrome.trafficLightsView.isDarkSurface, "dark theme sets isDarkSurface true")
+        expectEqual(defaults.string(forKey: themeKey), "rgb(37, 39, 40)", "dark theme persisted in UserDefaults")
+
+        // Fresh WindowChromeController preloads persisted theme color before first paint
+        let preloadedChrome = WindowChromeController()
+        expectTrue(preloadedChrome.trafficLightsView.isDarkSurface, "fresh chrome preloads dark surface from UserDefaults")
+
         expectTrue(chrome.applyTheme(backgroundColor: "rgb(255, 255, 255)"), "light theme applied")
         expectTrue(!chrome.trafficLightsView.isDarkSurface, "light theme sets isDarkSurface false")
+        expectEqual(defaults.string(forKey: themeKey), "rgb(255, 255, 255)", "light theme persisted in UserDefaults")
         expectTrue(!chrome.applyTheme(backgroundColor: "transparent"), "invalid theme rejected")
         expectTrue(WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: []), "chrome accepts unmodified single click")
         expectTrue(!WindowChromeController.shouldAcceptMouseDownForDrag(clickCount: 1, modifierFlags: [.command]), "chrome rejects command click")
@@ -1042,6 +1061,7 @@ enum WebKitIntegrationTests {
         _ = pumpUntil(timeout: 0.3) { !completions.isEmpty }
         expectEqual(completions, [false], "closing login window fires completion(false) once")
         expectTrue(window.delegate == nil, "window.delegate cleared after close")
+        expectTrue(window.contentView == nil, "login window contentView cleared to release WebView")
 
         window.close()
         _ = pumpUntil(timeout: 0.2) { false }
@@ -1074,6 +1094,7 @@ enum WebKitIntegrationTests {
         expectTrue(controller1.webView.navigationDelegate == nil, "navigationDelegate cleared after webViewDidClose")
         expectTrue(controller1.webView.uiDelegate == nil, "uiDelegate cleared after webViewDidClose")
         expectTrue(window1.delegate == nil, "window.delegate cleared after webViewDidClose")
+        expectTrue(window1.contentView == nil, "call window1 contentView cleared after webViewDidClose")
 
         controller1.webViewDidClose(controller1.webView)
         controller1.closeCall()
@@ -1098,6 +1119,7 @@ enum WebKitIntegrationTests {
         expectTrue(controller2.webView.navigationDelegate == nil, "navigationDelegate cleared after window close")
         expectTrue(controller2.webView.uiDelegate == nil, "uiDelegate cleared after window close")
         expectTrue(window2.delegate == nil, "window.delegate cleared after window close")
+        expectTrue(window2.contentView == nil, "call window2 contentView cleared after window close")
 
         window2.close()
         controller2.closeCall()
@@ -2858,6 +2880,140 @@ enum WebKitIntegrationTests {
         extraWin.close()
     }
 
+    static func testWebViewRecyclingPreservesChromeZOrderAndReleasesOldWebView() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let vc = ViewController(nibName: nil, bundle: nil)
+        vc.view = container
+
+        weak var weakOldWebView: GoofyWebView?
+        autoreleasepool {
+            let initialConfig = WKWebViewConfiguration()
+            initialConfig.websiteDataStore = .nonPersistent()
+            let initialWebView = GoofyWebView(frame: container.bounds, configuration: initialConfig)
+            weakOldWebView = initialWebView
+            vc.webView = initialWebView
+            container.addSubview(initialWebView)
+            vc.recycleWebView(loading: URL(string: "about:blank")!, clearMemoryCache: false)
+        }
+
+        expectTrue(weakOldWebView == nil, "recycled old GoofyWebView deallocated cleanly")
+        expectTrue(vc.webView != nil, "new GoofyWebView installed after recycle")
+        expectTrue(vc.webView.superview === container, "new GoofyWebView added to container")
+
+        let trafficLights = container.subviews.first { $0 is VerticalTrafficLightsView }
+        expectTrue(trafficLights != nil, "VerticalTrafficLightsView present after recycle")
+        if let trafficLights,
+            let webIdx = container.subviews.firstIndex(where: { $0 === vc.webView }),
+            let lightsIdx = container.subviews.firstIndex(where: { $0 === trafficLights })
+        {
+            expectTrue(webIdx < lightsIdx, "VerticalTrafficLightsView stays above recycled GoofyWebView")
+        }
+
+        // Second recycle reuses existing trafficLightsView without duplicating it
+        weak var weakSecondWebView: GoofyWebView?
+        autoreleasepool {
+            weakSecondWebView = vc.webView
+            vc.recycleWebView(loading: URL(string: "about:blank")!, clearMemoryCache: false)
+        }
+        expectTrue(weakSecondWebView == nil, "second recycle releases previous GoofyWebView")
+        let trafficLightsCount = container.subviews.filter { $0 is VerticalTrafficLightsView }.count
+        expectEqual(trafficLightsCount, 1, "exactly one VerticalTrafficLightsView after multiple recycles")
+        let webViewCount = container.subviews.filter { $0 is GoofyWebView }.count
+        expectEqual(webViewCount, 1, "exactly one GoofyWebView after multiple recycles")
+    }
+
+    static func testGitHubUpdaterExtractAndSignatureValidation() {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent(
+            "goofy-updater-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        do {
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+            let fakeApp = workDir.appendingPathComponent("Goofy.app", isDirectory: true)
+            let contentsDir = fakeApp.appendingPathComponent("Contents", isDirectory: true)
+            try fm.createDirectory(at: contentsDir, withIntermediateDirectories: true)
+            let plist = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                <plist version="1.0"><dict>
+                <key>CFBundleIdentifier</key><string>cc.buechele.Goofy</string>
+                </dict></plist>
+                """
+            try plist.write(
+                to: contentsDir.appendingPathComponent("Info.plist"),
+                atomically: true,
+                encoding: .utf8
+            )
+
+            let zipURL = workDir.appendingPathComponent("Goofy-4.0.999.zip")
+            let zipProc = Process()
+            zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+            zipProc.currentDirectoryURL = workDir
+            zipProc.arguments = ["-q", "-r", zipURL.path, "Goofy.app"]
+            try zipProc.run()
+            zipProc.waitUntilExit()
+            expectEqual(zipProc.terminationStatus, 0, "created test update zip")
+
+            let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
+            try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            let locatedApp = try GitHubUpdater.extractZipAndLocateApp(
+                zipURL: zipURL, into: extractDir)
+            expectEqual(locatedApp.lastPathComponent, "Goofy.app", "extractZipAndLocateApp locates extracted .app")
+
+            // Unsigned/tampered .app must fail code signature verification
+            var threwUnsigned = false
+            do {
+                try GitHubUpdater.verifyDownloadedApp(
+                    at: locatedApp,
+                    expectedBundleID: "cc.buechele.Goofy",
+                    referenceAppURL: locatedApp
+                )
+            } catch {
+                threwUnsigned = true
+            }
+            expectTrue(threwUnsigned, "verifyDownloadedApp rejects unsigned/tampered app bundle")
+
+            // Mismatched bundle identifier must fail before signature check
+            var threwMismatch = false
+            do {
+                try GitHubUpdater.verifyDownloadedApp(
+                    at: locatedApp,
+                    expectedBundleID: "com.evil.OtherApp",
+                    referenceAppURL: locatedApp
+                )
+            } catch GitHubUpdater.UpdateError.bundleIdentifierMismatch {
+                threwMismatch = true
+            } catch {
+                threwMismatch = false
+            }
+            expectTrue(threwMismatch, "verifyDownloadedApp rejects mismatched CFBundleIdentifier")
+        } catch {
+            failed += 1
+            print("FAIL testGitHubUpdaterExtractAndSignatureValidation threw: \(error)")
+        }
+    }
+
+    static func testDeveloperExtrasPreferenceToggle() {
+        let defaults = UserDefaults.standard
+        let key = WebViewHelpers.developerExtrasEnabledKey
+        let prev = defaults.object(forKey: key)
+        defer {
+            if let prev {
+                defaults.set(prev, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
+
+        defaults.removeObject(forKey: key)
+        expectEqual(WebViewHelpers.isDeveloperExtrasEnabled, false, "developerExtrasEnabled defaults to false in non-DEBUG builds")
+        defaults.set(true, forKey: key)
+        expectEqual(WebViewHelpers.isDeveloperExtrasEnabled, true, "developerExtrasEnabled respects UserDefaults opt-in")
+        defaults.set(false, forKey: key)
+        expectEqual(WebViewHelpers.isDeveloperExtrasEnabled, false, "developerExtrasEnabled respects UserDefaults opt-out")
+    }
+
     static func main() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let repoPath = CommandLine.arguments.count > 1
@@ -2892,6 +3048,9 @@ enum WebKitIntegrationTests {
         testCreateWebViewPopupIsolationAndMessageFilter()
         testPendingThreadNavigationDeliveryAndCleanup()
         testWindowsToRestorePriority()
+        testWebViewRecyclingPreservesChromeZOrderAndReleasesOldWebView()
+        testGitHubUpdaterExtractAndSignatureValidation()
+        testDeveloperExtrasPreferenceToggle()
 
         print("WebKitIntegrationTests: \(passed) passed, \(failed) failed")
         exit(failed > 0 ? 1 : 0)

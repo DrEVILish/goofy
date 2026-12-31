@@ -59,6 +59,7 @@ final class CallWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         if let blankURL = URL(string: "about:blank") {
             webView.load(URLRequest(url: blankURL))
         }
+        window.contentView = nil
         window.delegate = nil
         if closeWindow {
             window.close()

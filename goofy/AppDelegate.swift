@@ -5,21 +5,18 @@
 //  Created by Daniel Büchele on 02/01/2026.
 //
 
-import AppUpdater
 import Cocoa
-import Combine
 import os
 import ServiceManagement
-internal import Version
 
 @main
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
-    static let appUpdater = AppUpdater(
+    static let updater = GitHubUpdater(
         owner: "DrEVILish", repo: "goofy", releasePrefix: "Goofy")
 
-    private var cancellables = Set<AnyCancellable>()
     private weak var mainWindow: NSWindow?
+    private static let startupUpdateCheckDelay: TimeInterval = 15.0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Set window delegate to intercept close events
@@ -29,20 +26,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.setFrameAutosaveName("MainWindow")
         }
 
-
-        // Observe update state changes to show install prompt
-        Self.appUpdater.$state
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in
-                WebViewHelpers.logger.info(
-                    "[AutoUpdater] State changed: \(String(describing: state), privacy: .public)")
-                if case .downloaded(let release, _, let bundle) = state {
-                    self?.showUpdateAlert(version: release.tagName.description, bundle: bundle)
+        // Defer automatic update check so it doesn't compete with initial Messenger load
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startupUpdateCheckDelay) {
+            [weak self] in
+            Self.updater.check { result in
+                switch result {
+                case .updateReady(let version, let bundleURL):
+                    self?.showUpdateAlert(version: version, bundleURL: bundleURL)
+                case .upToDate:
+                    WebViewHelpers.logger.info("[Updater] App is up to date")
+                case .failed(let error):
+                    WebViewHelpers.logger.info(
+                        "[Updater] Background check failed: \(error.localizedDescription, privacy: .public)"
+                    )
                 }
             }
-            .store(in: &cancellables)
-
-        Self.appUpdater.check()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -72,7 +71,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return true
     }
 
-    private func showUpdateAlert(version: String, bundle: Bundle) {
+    private func showUpdateAlert(version: String, bundleURL: URL) {
         let alert = NSAlert()
         alert.messageText = "Update Available"
         alert.informativeText =
@@ -83,7 +82,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let response = alert.runModal()
         if response == .alertFirstButtonReturn {
-            Self.appUpdater.install(bundle)
+            do {
+                try Self.updater.install(downloadedAppURL: bundleURL)
+            } catch {
+                WebViewHelpers.logger.error(
+                    "[Updater] Install failed: \(error.localizedDescription, privacy: .public)")
+                let errorAlert = NSAlert()
+                errorAlert.messageText = "Update Install Failed"
+                errorAlert.informativeText = error.localizedDescription
+                errorAlert.alertStyle = .warning
+                errorAlert.addButton(withTitle: "OK")
+                errorAlert.runModal()
+            }
         }
     }
 
@@ -126,39 +136,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @IBAction func checkForUpdates(_ sender: Any?) {
-        let showUpToDateAlert: () -> Void = {
-            DispatchQueue.main.async {
+        Self.updater.check { [weak self] result in
+            switch result {
+            case .updateReady(let version, let bundleURL):
+                self?.showUpdateAlert(version: version, bundleURL: bundleURL)
+            case .upToDate:
                 let alert = NSAlert()
                 alert.messageText = "No Update Available"
                 alert.informativeText = "You're running the latest version of Goofy."
                 alert.alertStyle = .informational
                 alert.addButton(withTitle: "OK")
                 alert.runModal()
+            case .failed(let error):
+                let alert = NSAlert()
+                alert.messageText = "Update Check Failed"
+                alert.informativeText = error.localizedDescription
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
             }
         }
-
-        Self.appUpdater.check(
-            success: {
-                // Success is called when check completes - if no update window appears,
-                // it means we're on the latest version
-                showUpToDateAlert()
-            },
-            fail: { error in
-                // AUError.cancelled means the app is already up-to-date (not an actual error)
-                if case AUError.cancelled = error {
-                    showUpToDateAlert()
-                    return
-                }
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "Update Check Failed"
-                    alert.informativeText = error.localizedDescription
-                    alert.alertStyle = .warning
-                    alert.addButton(withTitle: "OK")
-                    alert.runModal()
-                }
-            }
-        )
     }
 
 }
