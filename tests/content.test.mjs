@@ -33,6 +33,7 @@ function createFakeEnvironment({
   enableEvents = false,
   enableWindowEvents = false,
   hidden = false,
+  readyState = undefined,
 } = {}) {
   const messages = [];
   const observers = [];
@@ -52,6 +53,7 @@ function createFakeEnvironment({
   let currentSearchInputPresent = searchInputPresent;
   let currentPrefersDark = prefersDark;
   let currentHidden = hidden;
+  let currentReadyState = readyState;
   let newMessageClicked = false;
   let searchClicked = false;
   let searchFocused = false;
@@ -105,6 +107,9 @@ function createFakeEnvironment({
     body,
     get hidden() {
       return currentHidden;
+    },
+    get readyState() {
+      return currentReadyState;
     },
     ...(documentElement ? { documentElement } : {}),
     ...(enableEvents
@@ -484,6 +489,9 @@ function createFakeEnvironment({
     },
     setHidden(value) {
       currentHidden = Boolean(value);
+    },
+    setReadyState(value) {
+      currentReadyState = value;
     },
     getActionState() {
       return { newMessageClicked, searchClicked, searchFocused };
@@ -3266,4 +3274,112 @@ test("zero-polling layout watchers ignore grid/textbox mutations, prune grid sub
   handle.disconnect();
   assert.equal(env.timeouts.filter((t) => !t.cleared).length, 0);
   assert.equal(env.intervals.length, 0);
+});
+
+test("atDocumentStart init ignores BigPipe script/style chunks, marks FCP header early without theme flash, and upgrades cleanly on DOMContentLoaded", () => {
+  const trackers = createMarkerTrackers();
+  const docEl = { id: "html" };
+  const body = { id: "body", parentElement: docEl };
+  const header = trackers.track(createTrackedNode("HEADER"));
+  header.getBoundingClientRect = () => ({ left: 0, top: 0, width: 360, height: 49 });
+  const nav = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 360, height: 700 }),
+    querySelectorAll: (sel) => (sel === "header" ? [header] : []),
+  };
+  let navMounted = false;
+
+  const env = createFakeEnvironment({
+    documentElement: docEl,
+    body,
+    readyState: "loading",
+    enableEvents: true,
+    enableWindowEvents: true,
+    allElements: {
+      get '[role="navigation"]'() {
+        return navMounted ? [nav] : [];
+      },
+    },
+    markedHeaders: trackers.markedHeaders,
+    markedLightboxControls: trackers.markedLightboxControls,
+    computedStyles: new Map([[body, { backgroundColor: "rgb(255, 255, 255)" }]]),
+    threads: [{ href: "/messages/t/1", name: "Alice", snippet: "hi", unread: true }],
+  });
+
+  const handle = env.goofy.init();
+  // Drag (mousedown + dblclick) + DOMContentLoaded listener active immediately
+  assert.equal(env.getDocListenerCount(), 3);
+  assert.equal(env.findGridObserver(), undefined);
+  assert.equal(env.intervals.length, 0);
+
+  // Streaming <script>, <style>, <link>, <meta> chunks during BigPipe schedule 0 early layout timers
+  const earlyObs = env.observers[0];
+  assert.ok(earlyObs && !earlyObs.disconnected);
+  earlyObs.fire([
+    {
+      target: docEl,
+      addedNodes: [
+        { nodeType: 1, tagName: "SCRIPT" },
+        { nodeType: 1, tagName: "LINK" },
+        { nodeType: 1, tagName: "STYLE" },
+        { nodeType: 1, tagName: "META" },
+      ],
+      removedNodes: [],
+    },
+  ]);
+  assert.equal(env.timeouts.filter((t) => !t.cleared).length, 0);
+  assert.equal(header.getAttribute("data-goofy-header"), null);
+
+  // Visual FCP sidebar node arrives before DOMContentLoaded -> header padded early, no premature white theme flash
+  navMounted = true;
+  earlyObs.fire([
+    {
+      target: body,
+      addedNodes: [{ nodeType: 1, tagName: "DIV" }],
+      removedNodes: [],
+    },
+  ]);
+  assert.equal(env.timeouts.filter((t) => !t.cleared).length, 1);
+  env.flushTimeouts();
+  assert.equal(header.getAttribute("data-goofy-header"), "true");
+  assert.equal(themes(env.messages).length, 0);
+
+  // DOMContentLoaded transitions cleanly to full init without duplicating drag listeners
+  env.setReadyState("interactive");
+  env.dispatchDocEvent("DOMContentLoaded", {});
+  assert.equal(earlyObs.disconnected, true);
+  assert.ok(env.findGridObserver(), "grid observer attached on DOMContentLoaded");
+  assert.deepEqual(themes(env.messages), [
+    { type: "theme", backgroundColor: "rgb(255, 255, 255)" },
+  ]);
+  // Drag listeners (2) + click (1) + header visibilitychange (1) + grid visibilitychange (1) = 5 (no duplicate drag)
+  assert.equal(env.getDocListenerCount(), 5);
+  assert.equal(env.intervals.length, 0);
+
+  handle.disconnect();
+  assert.equal(env.observers.every((o) => o.disconnected), true);
+  assert.equal(env.resizeObservers.every((o) => o.disconnected), true);
+  assert.equal(env.getDocListenerCount(), 0);
+  assert.equal(env.getWindowListenerCount(), 0);
+});
+
+test("atDocumentStart init disconnect before DOMContentLoaded cancels early observers and ignores later DOMContentLoaded", () => {
+  const docEl = { id: "html" };
+  const env = createFakeEnvironment({
+    documentElement: docEl,
+    readyState: "loading",
+    enableEvents: true,
+    enableWindowEvents: true,
+  });
+
+  const handle = env.goofy.init();
+  assert.equal(env.getDocListenerCount(), 3);
+  handle.disconnect();
+  assert.equal(env.getDocListenerCount(), 0);
+  assert.equal(env.observers.every((o) => o.disconnected), true);
+
+  // Late DOMContentLoaded after disconnect must not start full init
+  env.setReadyState("interactive");
+  env.dispatchDocEvent("DOMContentLoaded", {});
+  assert.equal(env.findGridObserver(), undefined);
+  assert.equal(env.getDocListenerCount(), 0);
 });

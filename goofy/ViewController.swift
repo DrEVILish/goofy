@@ -94,10 +94,9 @@ class ViewController: NSViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        setupWebView()
+        setupWebViewAndLoad()
         setupReloadController()
         setupNotifications()
-        loadMessenger()
     }
 
     override func viewDidAppear() {
@@ -123,11 +122,16 @@ class ViewController: NSViewController {
 
     private static let defaultMessengerURL = URL(string: "https://www.facebook.com/messages/")!
 
-    private static let cachedStyleCSS: String? = {
-        guard let url = Bundle.main.url(forResource: "style", withExtension: "css") else {
+    private static let cachedEscapedStyleCSS: String? = {
+        guard let url = Bundle.main.url(forResource: "style", withExtension: "css"),
+            let cssContent = try? String(contentsOf: url, encoding: .utf8)
+        else {
             return nil
         }
-        return try? String(contentsOf: url, encoding: .utf8)
+        return cssContent
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "`", with: "\\`")
+            .replacingOccurrences(of: "$", with: "\\$")
     }()
 
     private static let cachedContentJS: String? = {
@@ -137,12 +141,15 @@ class ViewController: NSViewController {
         return try? String(contentsOf: url, encoding: .utf8)
     }()
 
-    private func setupWebView() {
+    private func setupWebViewAndLoad() {
+        webView = makeWebView(isFullScreen: false)
+        // Kick off WebKit XPC spawn and HTTP/3 navigation before installing chrome views,
+        // constraints, reload timers, or notification XPC so network fetch runs in parallel.
+        loadMessenger()
+        attachURLObserver(to: webView)
         chromeController.onWindowShown = { [weak self] in
             self?.handleWindowShown()
         }
-        webView = makeWebView(isFullScreen: false)
-        attachURLObserver(to: webView)
         chromeController.install(in: view, webView: webView) { [weak self] in
             self?.zoomLevel ?? 1.0
         }
@@ -210,11 +217,7 @@ class ViewController: NSViewController {
             WeakScriptMessageHandler(self), contentWorld: .defaultClient, name: messageHandlerName)
 
         // Inject style.css at document start (before page renders)
-        if let cssContent = Self.cachedStyleCSS {
-            let escapedCSS = cssContent
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "`", with: "\\`")
-                .replacingOccurrences(of: "$", with: "\\$")
+        if let escapedCSS = Self.cachedEscapedStyleCSS {
             let initialInsetJS: String
             if let inset = GoofyPolicy.trafficLightsHeaderInsetCSS(
                 zoomLevel: Double(zoomLevel), isFullScreen: isFullScreen)
@@ -241,11 +244,12 @@ class ViewController: NSViewController {
             userContentController.addUserScript(cssScript)
         }
 
-        // Inject content.js at document end
+        // Inject content.js at document start so dead-space drag and FCP header padding
+        // activate while Messenger's BigPipe HTML streams; full observers start on DOMContentLoaded.
         if let scriptContent = Self.cachedContentJS {
             let userScript = WKUserScript(
                 source: scriptContent,
-                injectionTime: .atDocumentEnd,
+                injectionTime: .atDocumentStart,
                 forMainFrameOnly: true,
                 in: .defaultClient
             )

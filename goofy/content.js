@@ -8,6 +8,15 @@ window.__GOOFY = {
 
   TOP_LEFT_CONTROL_SELECTOR: '[role="button"], button, a',
 
+  NON_VISUAL_TAGS: new Set([
+    "SCRIPT",
+    "STYLE",
+    "LINK",
+    "META",
+    "TITLE",
+    "NOSCRIPT",
+  ]),
+
   MAX_THREAD_SNAPSHOTS: 500,
 
   INTERACTIVE_DRAG_EXCLUDE_SELECTOR: [
@@ -1051,6 +1060,39 @@ window.__GOOFY = {
     return Array.from(new Set([...targets, ...lightboxTargets]));
   },
 
+  isRelevantLayoutMutation: function (records) {
+    if (!Array.isArray(records) || records.length === 0) return true;
+    const isVisualElement = (node) => {
+      if (!node) return true;
+      if (node.nodeType !== 1) return false;
+      const tag =
+        typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+      return !this.NON_VISUAL_TAGS.has(tag);
+    };
+    for (const rec of records) {
+      const target = rec?.target;
+      if (
+        target &&
+        typeof target.closest === "function" &&
+        target.closest(
+          '[role="grid"], [role="listbox"], [role="log"], [role="textbox"]',
+        )
+      ) {
+        continue;
+      }
+      const added = rec?.addedNodes ? Array.from(rec.addedNodes) : [];
+      const removed = rec?.removedNodes ? Array.from(rec.removedNodes) : [];
+      if (added.length === 0 && removed.length === 0) return true;
+      for (const node of added) {
+        if (isVisualElement(node)) return true;
+      }
+      for (const node of removed) {
+        if (isVisualElement(node)) return true;
+      }
+    }
+    return false;
+  },
+
   observeSidebarHeader: function () {
     let stopped = false;
     let lastHref = window.location?.href || "";
@@ -1207,37 +1249,11 @@ window.__GOOFY = {
     };
     this._layoutChangeHandler = layoutChangeHandler;
 
-    const isRelevantLayoutMutation = (records) => {
-      if (!Array.isArray(records) || records.length === 0) return true;
-      for (const rec of records) {
-        const target = rec?.target;
-        if (
-          target &&
-          typeof target.closest === "function" &&
-          target.closest(
-            '[role="grid"], [role="listbox"], [role="log"], [role="textbox"]',
-          )
-        ) {
-          continue;
-        }
-        const added = rec?.addedNodes ? Array.from(rec.addedNodes) : [];
-        const removed = rec?.removedNodes ? Array.from(rec.removedNodes) : [];
-        if (added.length === 0 && removed.length === 0) return true;
-        for (const node of added) {
-          if (!node || node.nodeType === 1) return true;
-        }
-        for (const node of removed) {
-          if (!node || node.nodeType === 1) return true;
-        }
-      }
-      return false;
-    };
-
     const structuralRoot = document.body || document.documentElement;
     if (structuralRoot && typeof MutationObserver === "function") {
       structuralObserver = new MutationObserver((records) => {
         if (stopped || document.hidden) return;
-        if (isRelevantLayoutMutation(records)) {
+        if (this.isRelevantLayoutMutation(records)) {
           scheduleCoalescedCheck();
         }
       });
@@ -1801,7 +1817,7 @@ window.__GOOFY = {
 
   // --- Init ---
 
-  init: function () {
+  _initWhenReady: function ({ dragHandle = null } = {}) {
     this.log("Initializing Goofy");
 
     const headerHandle = this.observeSidebarHeader();
@@ -1827,16 +1843,93 @@ window.__GOOFY = {
     });
 
     const themeHandle = this.observeTheme();
-    const dragHandle = this.setupWindowDrag();
+    const activeDragHandle = dragHandle || this.setupWindowDrag();
 
     return {
       disconnect: () => {
         gridHandle.disconnect();
         themeHandle.disconnect();
         headerHandle.disconnect();
-        dragHandle.disconnect();
+        activeDragHandle.disconnect();
       },
     };
+  },
+
+  init: function () {
+    if (
+      document.readyState === "loading" &&
+      typeof document.addEventListener === "function"
+    ) {
+      let stopped = false;
+      let fullHandle = null;
+      let earlyTimer = null;
+      let earlyObserver = null;
+      const dragHandle = this.setupWindowDrag();
+
+      const runEarlyHeaderSync = () => {
+        if (stopped) return;
+        this.markSidebarHeader();
+      };
+
+      const scheduleEarlySync = () => {
+        if (stopped || earlyTimer !== null) return;
+        earlyTimer = setTimeout(() => {
+          earlyTimer = null;
+          runEarlyHeaderSync();
+        }, 50);
+      };
+
+      const stopEarly = () => {
+        if (earlyTimer !== null) {
+          clearTimeout(earlyTimer);
+          earlyTimer = null;
+        }
+        earlyObserver?.disconnect();
+        earlyObserver = null;
+      };
+
+      if (document.documentElement && typeof MutationObserver === "function") {
+        earlyObserver = new MutationObserver((records) => {
+          if (stopped || document.hidden) return;
+          if (this.isRelevantLayoutMutation(records)) {
+            scheduleEarlySync();
+          }
+        });
+        earlyObserver.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+        });
+      }
+
+      const onDomReady = () => {
+        if (typeof document.removeEventListener === "function") {
+          document.removeEventListener("DOMContentLoaded", onDomReady, false);
+        }
+        stopEarly();
+        if (!stopped) {
+          fullHandle = this._initWhenReady({ dragHandle });
+        }
+      };
+      document.addEventListener("DOMContentLoaded", onDomReady, false);
+
+      return {
+        disconnect: () => {
+          stopped = true;
+          if (typeof document.removeEventListener === "function") {
+            document.removeEventListener("DOMContentLoaded", onDomReady, false);
+          }
+          stopEarly();
+          if (fullHandle) {
+            fullHandle.disconnect();
+            fullHandle = null;
+          } else {
+            dragHandle.disconnect();
+          }
+        },
+      };
+    }
+
+    return this._initWhenReady();
   },
 };
 

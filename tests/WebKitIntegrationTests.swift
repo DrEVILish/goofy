@@ -1216,7 +1216,7 @@ enum WebKitIntegrationTests {
 
         let jsScript = WKUserScript(
             source: jsContent,
-            injectionTime: .atDocumentEnd,
+            injectionTime: .atDocumentStart,
             forMainFrameOnly: true,
             in: .defaultClient
         )
@@ -1888,7 +1888,7 @@ enum WebKitIntegrationTests {
 
         let jsScript = WKUserScript(
             source: jsContent,
-            injectionTime: .atDocumentEnd,
+            injectionTime: .atDocumentStart,
             forMainFrameOnly: true,
             in: .defaultClient
         )
