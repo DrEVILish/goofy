@@ -531,6 +531,112 @@ enum WebKitIntegrationTests {
         controller.stop()
     }
 
+    static func testReloadControllerAsyncDraftCheckRaceGuards() {
+        func makeHarness() -> (
+            controller: ReloadController,
+            getCompletions: () -> [(Bool) -> Void],
+            getReloads: () -> [String],
+            setAppActive: (Bool) -> Void,
+            setInActiveCall: (Bool) -> Void,
+            setLoginActive: (Bool) -> Void
+        ) {
+            var appActive = false
+            var inActiveCall = false
+            var loginActive = false
+            var reloads: [String] = []
+            var completions: [(Bool) -> Void] = []
+
+            let controller = ReloadController(
+                isLoginActive: { loginActive },
+                isAppActive: { appActive },
+                isInActiveCall: { inActiveCall },
+                hasLoadedURL: { true },
+                onReload: { reason in reloads.append(reason) },
+                scheduleAfter: { _, work in DispatchWorkItem(block: work) },
+                checkHasUnsentDraft: { completion in completions.append(completion) },
+                memoryFootprintMB: { 100.0 }
+            )
+            return (
+                controller,
+                { completions },
+                { reloads },
+                { appActive = $0 },
+                { inActiveCall = $0 },
+                { loginActive = $0 }
+            )
+        }
+
+        // 1. Control: completion(false) with unchanged state performs timer reload
+        let c1 = makeHarness()
+        c1.controller.handleTimerFired()
+        expectEqual(c1.getCompletions().count, 1, "async draft control captures completion")
+        c1.getCompletions()[0](false)
+        expectEqual(c1.getReloads(), ["timer"], "async draft control reloads on false")
+        expectTrue(!c1.controller.reloadPending, "async draft control clears reloadPending")
+        c1.controller.stop()
+
+        // 2. appActive flips true before reply
+        let c2 = makeHarness()
+        c2.controller.handleTimerFired()
+        c2.setAppActive(true)
+        c2.getCompletions()[0](false)
+        expectEqual(c2.getReloads(), [], "appActive flip blocks stale draft-checked reload")
+        expectTrue(c2.controller.reloadPending, "appActive flip keeps reloadPending true")
+        c2.controller.stop()
+
+        // 3. inActiveCall flips true before reply
+        let c3 = makeHarness()
+        c3.controller.handleTimerFired()
+        c3.setInActiveCall(true)
+        c3.getCompletions()[0](false)
+        expectEqual(c3.getReloads(), [], "inActiveCall flip blocks stale draft-checked reload")
+        expectTrue(c3.controller.reloadPending, "inActiveCall flip keeps reloadPending true")
+        c3.controller.stop()
+
+        // 4. loginActive flips true before reply
+        let c4 = makeHarness()
+        c4.controller.handleTimerFired()
+        c4.setLoginActive(true)
+        c4.getCompletions()[0](false)
+        expectEqual(c4.getReloads(), [], "loginActive flip blocks stale draft-checked reload")
+        expectTrue(!c4.controller.reloadPending, "loginActive flip leaves reloadPending false")
+        c4.controller.stop()
+
+        // 5. manualReload runs before stale reply (both false and true)
+        let c5a = makeHarness()
+        c5a.controller.handleTimerFired()
+        c5a.controller.manualReload()
+        c5a.getCompletions()[0](false)
+        expectEqual(c5a.getReloads(), ["manual"], "stale false reply after manualReload adds no reload")
+        expectTrue(!c5a.controller.reloadPending, "stale false reply after manualReload keeps reloadPending false")
+        c5a.controller.stop()
+
+        let c5b = makeHarness()
+        c5b.controller.handleTimerFired()
+        c5b.controller.manualReload()
+        c5b.getCompletions()[0](true)
+        expectEqual(c5b.getReloads(), ["manual"], "stale true reply after manualReload adds no reload")
+        expectTrue(!c5b.controller.reloadPending, "stale true reply after manualReload cannot restore reloadPending")
+        c5b.controller.stop()
+
+        // 6. didFinishNavigation runs before stale reply (both false and true)
+        let c6a = makeHarness()
+        c6a.controller.handleTimerFired()
+        c6a.controller.didFinishNavigation()
+        c6a.getCompletions()[0](false)
+        expectEqual(c6a.getReloads(), [], "stale false reply after didFinishNavigation fires no reload")
+        expectTrue(!c6a.controller.reloadPending, "stale false reply after didFinishNavigation leaves reloadPending false")
+        c6a.controller.stop()
+
+        let c6b = makeHarness()
+        c6b.controller.handleTimerFired()
+        c6b.controller.didFinishNavigation()
+        c6b.getCompletions()[0](true)
+        expectEqual(c6b.getReloads(), [], "stale true reply after didFinishNavigation fires no reload")
+        expectTrue(!c6b.controller.reloadPending, "stale true reply after didFinishNavigation cannot restore reloadPending")
+        c6b.controller.stop()
+    }
+
     static func testCurrentMemoryFootprintMB() {
         let footprint = WebViewHelpers.currentMemoryFootprintMB()
         expectTrue(footprint != nil, "currentMemoryFootprintMB returns a value")
@@ -1633,7 +1739,9 @@ enum WebKitIntegrationTests {
             webView,
             """
             (() => {
-              const nav = document.querySelector('[role="navigation"]');
+              const nav = Array.from(document.querySelectorAll('[role="navigation"]')).find(
+                (el) => !el.closest('[role="banner"]')
+              );
               const newLink = document.createElement('a');
               newLink.setAttribute('href', '/messages/new/');
               newLink.textContent = 'New';
@@ -1645,6 +1753,7 @@ enum WebKitIntegrationTests {
 
               const search = document.createElement('input');
               search.type = 'search';
+              search.id = 'sidebar-search';
               search.addEventListener('click', () => { window.__searchClicked = true; });
               search.addEventListener('focus', () => { window.__searchFocused = true; });
               nav.appendChild(search);
@@ -1660,7 +1769,7 @@ enum WebKitIntegrationTests {
         let (searchClicked, _) = evalJS(webView, "window.__searchClicked")
         let (searchFocused, _) = evalJS(
             webView,
-            "document.activeElement === document.querySelector('[role=\"navigation\"] input[type=\"search\"]')"
+            "document.activeElement === document.getElementById('sidebar-search')"
         )
         expectEqual(newClicked as? Bool, true, "newMessage clicked /messages/new/ link")
         expectEqual(searchClicked as? Bool, true, "focusSearch clicked search input")
@@ -1972,6 +2081,116 @@ enum WebKitIntegrationTests {
         expectEqual((narrowDict?["leftFullScreen"] as? NSNumber)?.doubleValue, 0.0, "narrow [role=\"main\"] Back button returns to 0px in fullscreen")
         expectTrue(narrowDict?["markedAfterReturn"] == nil || narrowDict?["markedAfterReturn"] is NSNull, "narrow [role=\"main\"] top bar unmarked when sidebar returns")
         expectEqual(narrowDict?["padAfterReturn"] as? String, "0px", "narrow [role=\"main\"] top bar paddingLeft cleared when sidebar returns")
+
+        // 5-7. Positioned controls inside padded <header>: left:0, static in absolute wrapper, left:auto
+        let (posHeaderResult, posHeaderErr) = evalJS(
+            webView,
+            """
+            return (() => {
+              const nav = document.getElementById('sidebar-nav');
+              const origRow = document.getElementById('subpage-common-row');
+              origRow.style.display = 'none';
+
+              const hdr = document.createElement('header');
+              hdr.id = 'pos-test-header';
+              hdr.style.cssText = 'position: relative; width: 320px; height: 48px; display: flex; align-items: center;';
+
+              const absZero = document.createElement('button');
+              absZero.type = 'button';
+              absZero.style.cssText = 'position: absolute; left: 0px; top: 8px; width: 32px; height: 32px;';
+
+              const absWrap = document.createElement('div');
+              absWrap.style.cssText = 'position: absolute; left: 0px; top: 8px; width: 32px; height: 32px;';
+              const staticInWrap = document.createElement('button');
+              staticInWrap.type = 'button';
+              staticInWrap.style.cssText = 'width: 32px; height: 32px;';
+              absWrap.appendChild(staticInWrap);
+
+              const absAuto = document.createElement('button');
+              absAuto.type = 'button';
+              absAuto.style.cssText = 'position: absolute; top: 8px; width: 32px; height: 32px;';
+
+              const scrolledOff = document.createElement('button');
+              scrolledOff.type = 'button';
+              scrolledOff.style.cssText = 'position: fixed; left: 0px; top: -40px; width: 32px; height: 28px;';
+
+              hdr.append(absZero, absWrap, absAuto, scrolledOff);
+              nav.appendChild(hdr);
+
+              window.__GOOFY.markSidebarHeader();
+              const r1ZeroLeft = absZero.getBoundingClientRect().left;
+              const r1ZeroAttr = absZero.getAttribute('data-goofy-lightbox-control');
+              const r1WrapLeft = staticInWrap.getBoundingClientRect().left;
+              const r1AutoLeft = absAuto.getBoundingClientRect().left;
+              const r1AutoAttr = absAuto.getAttribute('data-goofy-lightbox-control');
+              const r1ScrolledAttr = scrolledOff.getAttribute('data-goofy-lightbox-control');
+
+              window.__GOOFY.markSidebarHeader();
+              const r2ZeroLeft = absZero.getBoundingClientRect().left;
+              const r2WrapLeft = staticInWrap.getBoundingClientRect().left;
+              const r2AutoLeft = absAuto.getBoundingClientRect().left;
+
+              document.documentElement.classList.add('goofy-fullscreen');
+              const fsZeroLeft = absZero.getBoundingClientRect().left;
+              document.documentElement.classList.remove('goofy-fullscreen');
+              const restoredZeroLeft = absZero.getBoundingClientRect().left;
+
+              hdr.remove();
+              origRow.style.display = 'flex';
+              window.__GOOFY.markSidebarHeader();
+              return { r1ZeroLeft, r1ZeroAttr, r1WrapLeft, r1AutoLeft, r1AutoAttr, r1ScrolledAttr, r2ZeroLeft, r2WrapLeft, r2AutoLeft, fsZeroLeft, restoredZeroLeft };
+            })();
+            """,
+            in: .defaultClient
+        )
+        expectTrue(posHeaderErr == nil, "positioned header controls geometry check succeeded")
+        let posDict = posHeaderResult as? [String: Any]
+        expectTrue(((posDict?["r1ZeroLeft"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "absolute left:0 button shifted >= 38px on run 1")
+        expectEqual(posDict?["r1ZeroAttr"] as? String, "true", "absolute left:0 button gets lightbox fallback marker")
+        expectTrue(((posDict?["r2ZeroLeft"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "absolute left:0 button stays >= 38px on run 2")
+        expectEqual((posDict?["fsZeroLeft"] as? NSNumber)?.doubleValue, 0.0, "absolute left:0 button returns to 0px in fullscreen")
+        expectTrue(((posDict?["restoredZeroLeft"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "absolute left:0 button restores >= 38px after fullscreen")
+        expectTrue(((posDict?["r1WrapLeft"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "static button in absolute wrapper shifted >= 38px on run 1")
+        expectTrue(((posDict?["r2WrapLeft"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "static button in absolute wrapper stays >= 38px on run 2")
+        let autoLeft1 = (posDict?["r1AutoLeft"] as? NSNumber)?.doubleValue ?? -1
+        let autoLeft2 = (posDict?["r2AutoLeft"] as? NSNumber)?.doubleValue ?? -1
+        expectTrue(autoLeft1 >= 38.0 && autoLeft1 < 76.0, "absolute left:auto button shifted once by header padding (got \(autoLeft1))")
+        expectTrue(autoLeft2 >= 38.0 && autoLeft2 < 76.0, "absolute left:auto button stays single-shifted on run 2 (got \(autoLeft2))")
+        expectTrue(posDict?["r1AutoAttr"] == nil || posDict?["r1AutoAttr"] is NSNull, "absolute left:auto button not given fallback marker")
+        expectTrue(posDict?["r1ScrolledAttr"] == nil || posDict?["r1ScrolledAttr"] is NSNull, "scrolled-off-top button not given fallback marker")
+
+        // 8. Narrow [role="main"] with absolute left:0 Back button cleared when sidebar returns
+        let (narrowAbsResult, narrowAbsErr) = evalJS(
+            webView,
+            """
+            return (() => {
+              const nav = document.getElementById('sidebar-nav');
+              const main = document.getElementById('main-pane');
+              const mainBar = document.getElementById('main-topbar');
+              const mainBtn = document.getElementById('main-back-btn');
+              mainBar.style.position = 'relative';
+              mainBtn.style.cssText = 'position: absolute; left: 0px; top: 8px; width: 32px; height: 32px;';
+
+              nav.style.display = 'none';
+              main.style.display = 'block';
+              window.__GOOFY.markSidebarHeader();
+              const absLeft = mainBtn.getBoundingClientRect().left;
+              const absAttr = mainBtn.getAttribute('data-goofy-lightbox-control');
+
+              nav.style.display = 'block';
+              main.style.display = 'none';
+              window.__GOOFY.markSidebarHeader();
+              const attrAfterReturn = mainBtn.getAttribute('data-goofy-lightbox-control');
+              return { absLeft, absAttr, attrAfterReturn };
+            })();
+            """,
+            in: .defaultClient
+        )
+        expectTrue(narrowAbsErr == nil, "narrow [role=\"main\"] absolute button check succeeded")
+        let narrowAbsDict = narrowAbsResult as? [String: Any]
+        expectTrue(((narrowAbsDict?["absLeft"] as? NSNumber)?.doubleValue ?? -1) >= 38.0, "narrow [role=\"main\"] absolute Back button shifted >= 38px")
+        expectEqual(narrowAbsDict?["absAttr"] as? String, "true", "narrow [role=\"main\"] absolute Back button marked")
+        expectTrue(narrowAbsDict?["attrAfterReturn"] == nil || narrowAbsDict?["attrAfterReturn"] is NSNull, "narrow [role=\"main\"] absolute Back button unmarked when sidebar returns")
 
         ucc.removeScriptMessageHandler(forName: "goofy", contentWorld: .defaultClient)
     }
@@ -2458,6 +2677,117 @@ enum WebKitIntegrationTests {
         mainWindow.close()
     }
 
+    static func testPendingThreadNavigationDeliveryAndCleanup() {
+        let vc = ViewController(nibName: nil, bundle: nil)
+        vc.view = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let webView = GoofyWebView(
+            frame: NSRect(x: 0, y: 0, width: 600, height: 400),
+            configuration: config
+        )
+        let navWaiter = NavWaiter()
+        webView.navigationDelegate = navWaiter
+        vc.webView = webView
+
+        // Before URL loads: pending key stored, newer click replaces older key
+        vc.navigateToThread(threadKey: "/messages/t/first")
+        expectEqual(vc.pendingThreadKey, "/messages/t/first", "pendingThreadKey queued before initial load")
+        vc.navigateToThread(threadKey: "/messages/t/second")
+        expectEqual(vc.pendingThreadKey, "/messages/t/second", "newer notification click replaces older pendingThreadKey")
+
+        // Loaded page without window.__GOOFY: keepOnFailure=true retains, keepOnFailure=false consumes one-shot
+        webView.loadHTMLString(
+            "<!doctype html><html><body>No bridge yet</body></html>",
+            baseURL: URL(string: "https://www.facebook.com/messages/")!
+        )
+        expectTrue(pumpUntil(timeout: 10.0) { navWaiter.finished }, "pending thread test page loaded")
+
+        vc.deliverPendingThread(keepOnFailure: true)
+        expectTrue(
+            pumpUntil(timeout: 3.0) { vc.pendingThreadKey == "/messages/t/second" },
+            "keepOnFailure=true retains pendingThreadKey when __GOOFY is absent"
+        )
+
+        vc.deliverPendingThread(keepOnFailure: false)
+        expectEqual(vc.pendingThreadKey, nil, "pendingThreadKey cleared synchronously on one-shot replay")
+        _ = pumpUntil(timeout: 0.3) { false }
+        expectEqual(vc.pendingThreadKey, nil, "keepOnFailure=false does not restore pendingThreadKey on failure")
+
+        // Clear while async __GOOFY check is in flight: stale failure cannot restore pendingThreadKey
+        vc.navigateToThread(threadKey: "/messages/t/in-flight-cleared")
+        vc.clearPendingThreadNavigation()
+        _ = pumpUntil(timeout: 0.3) { false }
+        expectEqual(vc.pendingThreadKey, nil, "clearPendingThreadNavigation invalidates in-flight restore")
+
+        // Clear helper (shared by logOut and cancelled login) drops restored pending key without touching default data store
+        vc.navigateToThread(threadKey: "/messages/t/cleared")
+        expectTrue(
+            pumpUntil(timeout: 3.0) { vc.pendingThreadKey == "/messages/t/cleared" },
+            "pendingThreadKey restored before clear"
+        )
+        vc.clearPendingThreadNavigation()
+        expectEqual(vc.pendingThreadKey, nil, "clearPendingThreadNavigation drops pendingThreadKey")
+
+        // With window.__GOOFY installed: immediate delivery and post-load replay deliver exact threadKey
+        let (_, stubErr) = evalJS(
+            webView,
+            "window.__GOOFY = { navigateToThread(k) { window.__navigatedKey = k; } };",
+            in: .defaultClient
+        )
+        expectTrue(stubErr == nil, "installed __GOOFY stub in defaultClient")
+
+        vc.navigateToThread(threadKey: "/messages/t/delivered")
+        expectTrue(
+            pumpUntil(timeout: 3.0) {
+                (evalJS(webView, "return window.__navigatedKey;", in: .defaultClient).0 as? String)
+                    == "/messages/t/delivered"
+            },
+            "navigateToThread delivers immediately when loaded with __GOOFY"
+        )
+        expectEqual(vc.pendingThreadKey, nil, "pendingThreadKey nil after immediate delivery")
+
+        let replayConfig = WKWebViewConfiguration()
+        replayConfig.websiteDataStore = .nonPersistent()
+        let replayUCC = WKUserContentController()
+        replayUCC.addUserScript(
+            WKUserScript(
+                source: "window.__GOOFY = { navigateToThread(k) { window.__navigatedKey = k; } };",
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+        )
+        replayConfig.userContentController = replayUCC
+        let replayWebView = GoofyWebView(
+            frame: NSRect(x: 0, y: 0, width: 600, height: 400),
+            configuration: replayConfig
+        )
+        let replayWaiter = NavWaiter()
+        replayWebView.navigationDelegate = replayWaiter
+        vc.webView = replayWebView
+
+        replayWebView.loadHTMLString(
+            "<!doctype html><html><body>Reloading</body></html>",
+            baseURL: URL(string: "https://www.facebook.com/messages/")!
+        )
+        vc.navigateToThread(threadKey: "/messages/t/after-load")
+        expectTrue(pumpUntil(timeout: 10.0) { replayWaiter.finished }, "replay test page loaded")
+        vc.deliverPendingThread(keepOnFailure: false)
+        expectTrue(
+            pumpUntil(timeout: 3.0) {
+                (evalJS(replayWebView, "return window.__navigatedKey;", in: .defaultClient).0 as? String)
+                    == "/messages/t/after-load"
+            },
+            "deliverPendingThread replays queued click after load completes"
+        )
+        expectEqual(vc.pendingThreadKey, nil, "pendingThreadKey cleared after replay")
+
+        webView.navigationDelegate = nil
+        replayWebView.navigationDelegate = nil
+    }
+
     static func testWindowsToRestorePriority() {
         func makeWindow() -> NSWindow {
             let w = NSWindow(
@@ -2542,6 +2872,7 @@ enum WebKitIntegrationTests {
         testVerticalTrafficLightsActionsAndDragGuard()
         testReloadControllerLifecycle()
         testReloadControllerResignGraceAndDraftProtection()
+        testReloadControllerAsyncDraftCheckRaceGuards()
         testCurrentMemoryFootprintMB()
         testWindowChromeControllerThemeAndDragGuard()
         testZoomLevelClamping()
@@ -2559,6 +2890,7 @@ enum WebKitIntegrationTests {
         testFileDropNavigationCancelled()
         testComposerPasteEventWithContentScript(repoDir: repoURL)
         testCreateWebViewPopupIsolationAndMessageFilter()
+        testPendingThreadNavigationDeliveryAndCleanup()
         testWindowsToRestorePriority()
 
         print("WebKitIntegrationTests: \(passed) passed, \(failed) failed")

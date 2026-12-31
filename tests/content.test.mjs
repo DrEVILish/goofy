@@ -2247,7 +2247,8 @@ test("markSidebarHeader falls back to narrow [role=\"main\"] top bar and unmarks
   const mainHeader = trackers.track(createTrackedNode("HEADER"));
   mainHeader.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 50 });
   const mainDivBar = trackers.track(createTrackedNode("DIV"));
-  mainDivBar.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 48 });
+  mainDivBar.getBoundingClientRect = () =>
+    useDivBar ? { left: 0, top: 0, width: 480, height: 48 } : { left: 0, top: 0, width: 0, height: 0 };
   const mainBackBtn = trackers.track(createTrackedNode("BUTTON"));
   mainBackBtn.getBoundingClientRect = () => ({ left: mainBackLeft, top: 10, width: 32, height: 32 });
 
@@ -2783,4 +2784,185 @@ test("observeSidebarHeader pauses polling while hidden, refreshes on visibilityc
   // disconnect removes both click and visibilitychange listeners
   handle.disconnect();
   assert.equal(env.getDocListenerCount(), 0);
+});
+
+test("markSidebarHeader measured fallback shifts positioned controls, skips scrolled-off/fullscreen, and prevents 500ms loops", () => {
+  const trackers = createMarkerTrackers();
+  let isFullScreen = false;
+  let extraControl = null;
+
+  const docEl = {
+    style: { getPropertyValue: () => "" },
+    classList: { contains: (cls) => cls === "goofy-fullscreen" && isFullScreen },
+  };
+
+  const header = trackers.track(createTrackedNode("HEADER"));
+  const absLeftZero = trackers.track(createTrackedNode("BUTTON", { parentElement: header }));
+  const absLeftAuto = trackers.track(createTrackedNode("BUTTON", { parentElement: header }));
+  const scrolledOff = trackers.track(createTrackedNode("BUTTON", { parentElement: header }));
+  const unmovable = trackers.track(createTrackedNode("BUTTON", { parentElement: header }));
+  const newlyMounted = trackers.track(createTrackedNode("BUTTON", { parentElement: header }));
+
+  header.getBoundingClientRect = () => ({ left: 0, top: 0, width: 320, height: 48, bottom: 48 });
+  header.contains = (node) =>
+    node === header ||
+    node === absLeftZero ||
+    node === absLeftAuto ||
+    node === scrolledOff ||
+    node === unmovable ||
+    node === newlyMounted;
+  absLeftZero.getBoundingClientRect = () => ({ left: 0, top: 8, width: 28, height: 28, bottom: 36 });
+  absLeftAuto.getBoundingClientRect = () => ({ left: 38, top: 8, width: 28, height: 28, bottom: 36 });
+  scrolledOff.getBoundingClientRect = () => ({ left: 0, top: -40, width: 28, height: 28, bottom: -12 });
+  unmovable.getBoundingClientRect = () => ({ left: 0, top: 8, width: 28, height: 28, bottom: 36 });
+  newlyMounted.getBoundingClientRect = () => ({ left: 4, top: 10, width: 28, height: 28, bottom: 38 });
+
+  let controls = [absLeftZero, absLeftAuto, scrolledOff];
+  const nav = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 700, bottom: 700 }),
+    querySelectorAll(sel) {
+      if (sel === "header") return [header];
+      if (sel === '[role="button"], button, a') return extraControl ? [...controls, extraControl] : controls;
+      return [];
+    },
+  };
+  header.parentElement = nav;
+
+  let markCalls = 0;
+  const env = createFakeEnvironment({
+    documentElement: docEl,
+    allElements: { '[role="navigation"]': [nav] },
+    markedHeaders: trackers.markedHeaders,
+    markedLightboxControls: trackers.markedLightboxControls,
+    computedStyles: (el) => {
+      if (el === header) return { display: "block", visibility: "visible", paddingLeft: "38px", position: "static" };
+      if (el === absLeftZero || el === absLeftAuto || el === unmovable || el === newlyMounted) {
+        return { display: "block", visibility: "visible", position: "absolute", marginLeft: "0px" };
+      }
+      return { display: "block", visibility: "visible", position: "static", marginLeft: "0px" };
+    },
+    contains: (el) =>
+      el === header ||
+      el === absLeftZero ||
+      el === absLeftAuto ||
+      el === scrolledOff ||
+      el === unmovable ||
+      el === newlyMounted,
+  });
+
+  const origMark = env.goofy.markSidebarHeader.bind(env.goofy);
+  env.goofy.markSidebarHeader = () => {
+    markCalls += 1;
+    return origMark();
+  };
+
+  const handle = env.goofy.observeSidebarHeader();
+  assert.equal(markCalls, 1);
+  assert.equal(header.getAttribute("data-goofy-header"), "true");
+  assert.equal(absLeftZero.getAttribute("data-goofy-lightbox-control"), "true");
+  assert.equal(absLeftZero.getAttribute("data-goofy-header"), null);
+  assert.equal(absLeftAuto.getAttribute("data-goofy-lightbox-control"), null);
+  assert.equal(scrolledOff.getAttribute("data-goofy-lightbox-control"), null);
+
+  // Fullscreen skips fallback margin marking and clears previously applied lightbox markers
+  isFullScreen = true;
+  env.goofy.markSidebarHeader();
+  assert.equal(absLeftZero.getAttribute("data-goofy-lightbox-control"), null);
+  isFullScreen = false;
+  markCalls = 0;
+
+  // Unmovable control stays at left=0: initial refresh runs once, next interval does NOT loop
+  controls = [unmovable];
+  env.runIntervals();
+  assert.equal(markCalls, 1);
+  assert.equal(unmovable.getAttribute("data-goofy-lightbox-control"), "true");
+  env.runIntervals();
+  assert.equal(markCalls, 1);
+
+  // Newly mounted uncovered control DOES trigger a refresh
+  extraControl = newlyMounted;
+  env.runIntervals();
+  assert.equal(markCalls, 2);
+  assert.equal(newlyMounted.getAttribute("data-goofy-lightbox-control"), "true");
+  handle.disconnect();
+
+  // Visible container with no eligible header/control must not spin the 500ms interval
+  const emptyTrackers = createMarkerTrackers();
+  const emptyMain = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 480, height: 700, bottom: 700 }),
+    querySelectorAll: () => [],
+  };
+  let emptyMarkCalls = 0;
+  const emptyEnv = createFakeEnvironment({
+    allElements: { '[role="main"]': [emptyMain] },
+    markedHeaders: emptyTrackers.markedHeaders,
+    markedLightboxControls: emptyTrackers.markedLightboxControls,
+  });
+  const origEmptyMark = emptyEnv.goofy.markSidebarHeader.bind(emptyEnv.goofy);
+  emptyEnv.goofy.markSidebarHeader = () => {
+    emptyMarkCalls += 1;
+    return origEmptyMark();
+  };
+  const emptyHandle = emptyEnv.goofy.observeSidebarHeader();
+  assert.equal(emptyMarkCalls, 1);
+  emptyEnv.runIntervals();
+  emptyEnv.runIntervals();
+  assert.equal(emptyMarkCalls, 1);
+  emptyHandle.disconnect();
+});
+
+test("observeSidebarHeader deduplicates click refresh bursts without starving early 50ms refresh", () => {
+  const trackers = createMarkerTrackers();
+  const header = trackers.track(createTrackedNode("HEADER"));
+  header.getBoundingClientRect = () => ({ left: 0, top: 0, width: 320, height: 48, bottom: 48 });
+  const nav = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 700, bottom: 700 }),
+    querySelectorAll: (sel) => (sel === "header" ? [header] : []),
+  };
+
+  let markCalls = 0;
+  const env = createFakeEnvironment({
+    allElements: { '[role="navigation"]': [nav] },
+    markedHeaders: trackers.markedHeaders,
+    markedLightboxControls: trackers.markedLightboxControls,
+    enableEvents: true,
+    contains: (el) => el === header,
+  });
+
+  const origMark = env.goofy.markSidebarHeader.bind(env.goofy);
+  env.goofy.markSidebarHeader = () => {
+    markCalls += 1;
+    return origMark();
+  };
+
+  const handle = env.goofy.observeSidebarHeader();
+  assert.equal(markCalls, 1);
+
+  const mainTarget = { closest: (sel) => (sel.includes('[role="main"]') ? {} : null) };
+  env.dispatchDocClick(mainTarget);
+  const activeAfterFirst = env.timeouts.filter((t) => !t.cleared);
+  assert.equal(activeAfterFirst.length, 3);
+  const firstEarlyTimer = activeAfterFirst.find((t) => t.ms === 50);
+  assert.ok(firstEarlyTimer);
+
+  // Second and third rapid clicks replace trailing [250, 600] timers without clearing early 50ms timer
+  env.dispatchDocClick(mainTarget);
+  env.dispatchDocClick(mainTarget);
+  const activeAfterThird = env.timeouts.filter((t) => !t.cleared);
+  assert.equal(activeAfterThird.length, 3);
+  assert.equal(firstEarlyTimer.cleared, false);
+  assert.deepEqual(
+    activeAfterThird.map((t) => t.ms).sort((a, b) => a - b),
+    [50, 250, 600],
+  );
+
+  // Flush runs all 3 refreshes (initial 1 + 3 burst = 4)
+  env.flushTimeouts();
+  assert.equal(markCalls, 4);
+
+  // Disconnect cancels pending burst timers
+  env.dispatchDocClick(mainTarget);
+  assert.equal(env.timeouts.filter((t) => !t.cleared).length, 3);
+  handle.disconnect();
+  assert.equal(env.timeouts.filter((t) => !t.cleared).length, 0);
 });

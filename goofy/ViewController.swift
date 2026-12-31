@@ -79,6 +79,8 @@ class ViewController: NSViewController {
     private var isAuthenticated = false
     private var safariLoginController: SafariLoginController?
     private var callWindowControllers: [CallWindowController] = []
+    private(set) var pendingThreadKey: String?
+    private var threadNavigationGeneration: UInt64 = 0
 
     private var isInActiveCall: Bool {
         webView.cameraCaptureState != .none
@@ -271,7 +273,7 @@ class ViewController: NSViewController {
 
     @IBAction func newMessage(_ sender: Any?) {
         let script = "window.__GOOFY.newMessage();"
-        webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+        webView?.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
             if case .failure(let error) = result {
                 WebViewHelpers.logger.error(
                     "Failed to trigger new message: \(error.localizedDescription, privacy: .public)"
@@ -284,7 +286,7 @@ class ViewController: NSViewController {
 
     @IBAction func focusSearch(_ sender: Any?) {
         let script = "window.__GOOFY.focusSearch();"
-        webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+        webView?.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
             if case .failure(let error) = result {
                 WebViewHelpers.logger.error(
                     "Failed to focus search: \(error.localizedDescription, privacy: .public)")
@@ -304,6 +306,8 @@ class ViewController: NSViewController {
             self?.safariLoginController = nil
             if loggedIn {
                 self?.loadMessenger()
+            } else {
+                self?.clearPendingThreadNavigation()
             }
             self?.view.window?.makeKeyAndOrderFront(nil)
         }
@@ -313,6 +317,7 @@ class ViewController: NSViewController {
 
     @IBAction func logOut(_ sender: Any?) {
         reloadController?.cancelPending()
+        clearPendingThreadNavigation()
         let activeCalls = callWindowControllers
         callWindowControllers.removeAll()
         for controller in activeCalls {
@@ -401,19 +406,15 @@ class ViewController: NSViewController {
 
     // MARK: - Navigate to Thread
 
+    func clearPendingThreadNavigation() {
+        pendingThreadKey = nil
+        threadNavigationGeneration &+= 1
+    }
+
     func navigateToThread(threadKey: String) {
-        webView.callAsyncJavaScript(
-            "window.__GOOFY.navigateToThread(threadKey);",
-            arguments: ["threadKey": threadKey],
-            in: nil,
-            in: .defaultClient
-        ) { result in
-            if case .failure(let error) = result {
-                WebViewHelpers.logger.error(
-                    "Failed to navigate to thread: \(error.localizedDescription, privacy: .public)"
-                )
-            }
-        }
+        pendingThreadKey = threadKey
+        threadNavigationGeneration &+= 1
+        deliverPendingThread(keepOnFailure: true)
 
         // Bring window to front (including restoring from Dock if minimized)
         NSApp.activate(ignoringOtherApps: true)
@@ -422,6 +423,42 @@ class ViewController: NSViewController {
                 window.deminiaturize(nil)
             }
             window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func deliverPendingThread(keepOnFailure: Bool) {
+        guard let webView,
+            !webView.isLoading,
+            safariLoginController == nil,
+            GoofyPolicy.shouldReloadCurrentURLInPlace(webView.url),
+            let threadKey = pendingThreadKey
+        else {
+            return
+        }
+        pendingThreadKey = nil
+        threadNavigationGeneration &+= 1
+        let generation = threadNavigationGeneration
+        webView.callAsyncJavaScript(
+            "if (!window.__GOOFY) return false; window.__GOOFY.navigateToThread(threadKey); return true;",
+            arguments: ["threadKey": threadKey],
+            in: nil,
+            in: .defaultClient
+        ) { [weak self] result in
+            if case .success(let value) = result, value as? Bool == true {
+                return
+            }
+            if case .failure(let error) = result {
+                WebViewHelpers.logger.error(
+                    "Failed to navigate to thread: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+            if keepOnFailure,
+                let self,
+                self.threadNavigationGeneration == generation,
+                self.pendingThreadKey == nil
+            {
+                self.pendingThreadKey = threadKey
+            }
         }
     }
 }
@@ -548,6 +585,7 @@ extension ViewController: WKNavigationDelegate {
         WebViewHelpers.hasFacebookAuthCookie { [weak self] authenticated in
             if authenticated {
                 self?.isAuthenticated = true
+                self?.deliverPendingThread(keepOnFailure: false)
             } else {
                 WebViewHelpers.logger.info(
                     "[Goofy] Not authenticated, opening Safari login window")

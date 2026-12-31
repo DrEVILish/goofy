@@ -512,6 +512,31 @@ window.__GOOFY = {
     };
   },
 
+  isRectInTrafficLightsZone: function (rect, limitLeft, maxTop) {
+    if (!rect) return false;
+    const bottom =
+      typeof rect.bottom === "number"
+        ? rect.bottom
+        : rect.top + (rect.height || 0);
+    return bottom > 0 && rect.top < maxTop && rect.left < limitLeft;
+  },
+
+  syncMarkerAttribute: function (attribute, targets, previous) {
+    const existing = new Set([
+      ...this.queryAll(document, `[${attribute}="true"]`),
+      ...(previous || []),
+    ]);
+    for (const el of existing) {
+      if (!targets.has(el)) {
+        el.removeAttribute?.(attribute);
+      }
+    }
+    for (const target of targets) {
+      target.setAttribute?.(attribute, "true");
+    }
+    return targets;
+  },
+
   markSidebarHeader: function () {
     const { inset, maxLeft, maxTop } = this.getTrafficLightsBounds();
     const navs = this.getVisibleSidebarNavs();
@@ -586,9 +611,21 @@ window.__GOOFY = {
         if (!this.isElementVisible(el)) return false;
         if (el.closest?.('[role="grid"], [role="tablist"]')) return false;
         if (typeof el.getBoundingClientRect !== "function") return false;
-        return (
-          el.getBoundingClientRect().top < maxTop &&
-          this.getUnshiftedLeft(el) < maxLeft
+        const position =
+          typeof getComputedStyle === "function"
+            ? getComputedStyle(el)?.position || ""
+            : "";
+        if (position === "fixed" || position === "absolute") return false;
+        const rect = el.getBoundingClientRect();
+        return this.isRectInTrafficLightsZone(
+          {
+            left: this.getUnshiftedLeft(el),
+            top: rect.top,
+            height: rect.height,
+            bottom: rect.bottom,
+          },
+          maxLeft,
+          maxTop,
         );
       });
 
@@ -678,7 +715,7 @@ window.__GOOFY = {
       }
     }
 
-    const lightboxTargets = new Set();
+    const dialogLightboxTargets = new Set();
     for (const dialog of this.getVisibleTopLeftDialogs()) {
       const dialogControls = this.queryAll(
         dialog,
@@ -686,9 +723,16 @@ window.__GOOFY = {
       ).filter((el) => {
         if (!this.isElementVisible(el)) return false;
         if (typeof el.getBoundingClientRect !== "function") return false;
-        return (
-          el.getBoundingClientRect().top < maxTop &&
-          this.getUnshiftedLeft(el) < inset
+        const rect = el.getBoundingClientRect();
+        return this.isRectInTrafficLightsZone(
+          {
+            left: this.getUnshiftedLeft(el),
+            top: rect.top,
+            height: rect.height,
+            bottom: rect.bottom,
+          },
+          inset,
+          maxTop,
         );
       });
 
@@ -722,48 +766,99 @@ window.__GOOFY = {
           }
         }
         if (
-          Array.from(lightboxTargets).some((t) =>
+          Array.from(dialogLightboxTargets).some((t) =>
             this.isDescendantOrSelf(t, control),
           )
         ) {
           continue;
         }
-        for (const existing of Array.from(lightboxTargets)) {
+        for (const existing of Array.from(dialogLightboxTargets)) {
           if (this.isDescendantOrSelf(control, existing)) {
-            lightboxTargets.delete(existing);
+            dialogLightboxTargets.delete(existing);
           }
         }
-        lightboxTargets.add(control);
+        dialogLightboxTargets.add(control);
       }
     }
 
-    const existing = new Set([
-      ...this.queryAll(document, '[data-goofy-header="true"]'),
-      ...(this.lastMarkedHeaders || []),
-    ]);
-    for (const el of existing) {
-      if (!targets.has(el)) {
-        el.removeAttribute?.("data-goofy-header");
-      }
-    }
-    for (const target of targets) {
-      target.setAttribute?.("data-goofy-header", "true");
-    }
-    this.lastMarkedHeaders = targets;
+    this.lastMarkedHeaders = this.syncMarkerAttribute(
+      "data-goofy-header",
+      targets,
+      this.lastMarkedHeaders,
+    );
 
-    const existingLightbox = new Set([
-      ...this.queryAll(document, '[data-goofy-lightbox-control="true"]'),
-      ...(this.lastMarkedLightboxControls || []),
-    ]);
-    for (const el of existingLightbox) {
-      if (!lightboxTargets.has(el)) {
-        el.removeAttribute?.("data-goofy-lightbox-control");
+    const lightboxTargets = new Set(dialogLightboxTargets);
+    const isFullScreen = Boolean(
+      document.documentElement?.classList?.contains?.("goofy-fullscreen"),
+    );
+
+    if (!isFullScreen) {
+      const prevLightbox = new Set([
+        ...this.queryAll(document, '[data-goofy-lightbox-control="true"]'),
+        ...(this.lastMarkedLightboxControls || []),
+      ]);
+      for (const el of prevLightbox) {
+        if (!dialogLightboxTargets.has(el)) {
+          el.removeAttribute?.("data-goofy-lightbox-control");
+        }
+      }
+
+      const fallbackContainers =
+        navs.length > 0 ? navs : this.getVisibleTopLeftMains();
+      for (const container of fallbackContainers) {
+        const controls = this.queryAll(
+          container,
+          this.TOP_LEFT_CONTROL_SELECTOR,
+        );
+        for (const control of controls) {
+          if (!this.isElementVisible(control)) continue;
+          if (
+            control.closest?.(
+              '[role="grid"], [role="tablist"], [role="dialog"]',
+            )
+          ) {
+            continue;
+          }
+          if (targets.has(control)) continue;
+          if (typeof control.getBoundingClientRect !== "function") continue;
+          const rect = control.getBoundingClientRect();
+          if (!this.isRectInTrafficLightsZone(rect, maxLeft, maxTop)) continue;
+
+          // If inside a marked header whose CSS padding hasn't applied (e.g. unit test mock
+          // with no CSS engine), skip so in-flow controls aren't double-marked.
+          const markedAncestor = Array.from(targets).find((t) =>
+            this.isDescendantOrSelf(t, control),
+          );
+          if (markedAncestor) {
+            if (typeof getComputedStyle !== "function") continue;
+            const padLeft = parseFloat(
+              getComputedStyle(markedAncestor)?.paddingLeft,
+            );
+            if (!(Number.isFinite(padLeft) && padLeft > 0)) continue;
+          }
+
+          if (
+            Array.from(lightboxTargets).some((t) =>
+              this.isDescendantOrSelf(t, control),
+            )
+          ) {
+            continue;
+          }
+          for (const existing of Array.from(lightboxTargets)) {
+            if (this.isDescendantOrSelf(control, existing)) {
+              lightboxTargets.delete(existing);
+            }
+          }
+          lightboxTargets.add(control);
+        }
       }
     }
-    for (const control of lightboxTargets) {
-      control.setAttribute?.("data-goofy-lightbox-control", "true");
-    }
-    this.lastMarkedLightboxControls = lightboxTargets;
+
+    this.lastMarkedLightboxControls = this.syncMarkerAttribute(
+      "data-goofy-lightbox-control",
+      lightboxTargets,
+      this.lastMarkedLightboxControls,
+    );
 
     return Array.from(new Set([...targets, ...lightboxTargets]));
   },
@@ -771,23 +866,93 @@ window.__GOOFY = {
   observeSidebarHeader: function () {
     let lastHref = window.location?.href || "";
     let lastHasNav = this.getVisibleSidebarNavs().length > 0;
+    let lastHasMain = this.getVisibleTopLeftMains().length > 0;
     let lastMarked = this.markSidebarHeader();
-    const pendingTimers = new Set();
+    let earlyTimer = null;
+    const trailingTimers = new Set();
     let resizeTimer = null;
+
+    const getUncoveredTopLeftMap = () => {
+      const uncovered = new Map();
+      if (document.documentElement?.classList?.contains?.("goofy-fullscreen")) {
+        return uncovered;
+      }
+      const { inset, maxLeft, maxTop } = this.getTrafficLightsBounds();
+      const recordIfInZone = (el, limitLeft) => {
+        if (
+          !this.isElementVisible(el) ||
+          typeof el.getBoundingClientRect !== "function"
+        ) {
+          return;
+        }
+        const rect = el.getBoundingClientRect();
+        if (this.isRectInTrafficLightsZone(rect, limitLeft, maxTop)) {
+          uncovered.set(el, `${Math.round(rect.left)},${Math.round(rect.top)}`);
+        }
+      };
+      const navs = this.getVisibleSidebarNavs();
+      const containers = navs.length > 0 ? navs : this.getVisibleTopLeftMains();
+      for (const container of containers) {
+        const headings = this.queryAll(container, 'h1, h2, [role="heading"]');
+        for (const heading of headings) {
+          recordIfInZone(heading, maxLeft);
+        }
+        const controls = this.queryAll(
+          container,
+          this.TOP_LEFT_CONTROL_SELECTOR,
+        );
+        for (const control of controls) {
+          if (control.closest?.('[role="grid"], [role="tablist"]')) continue;
+          recordIfInZone(control, maxLeft);
+        }
+      }
+      for (const dialog of this.getVisibleTopLeftDialogs()) {
+        const controls = this.queryAll(dialog, this.TOP_LEFT_CONTROL_SELECTOR);
+        for (const control of controls) {
+          recordIfInZone(control, inset);
+        }
+      }
+      return uncovered;
+    };
+
+    let lastUncovered = getUncoveredTopLeftMap();
+
+    const clearBurstTimers = () => {
+      if (earlyTimer !== null) {
+        clearTimeout(earlyTimer);
+        earlyTimer = null;
+      }
+      for (const id of trailingTimers) {
+        clearTimeout(id);
+      }
+      trailingTimers.clear();
+    };
 
     const refresh = () => {
       lastHref = window.location?.href || "";
       lastHasNav = this.getVisibleSidebarNavs().length > 0;
+      lastHasMain = this.getVisibleTopLeftMains().length > 0;
       lastMarked = this.markSidebarHeader();
+      lastUncovered = getUncoveredTopLeftMap();
     };
 
     const scheduleRefreshBurst = () => {
-      for (const delay of [50, 250, 600]) {
+      if (earlyTimer === null) {
+        earlyTimer = setTimeout(() => {
+          earlyTimer = null;
+          refresh();
+        }, 50);
+      }
+      for (const id of trailingTimers) {
+        clearTimeout(id);
+      }
+      trailingTimers.clear();
+      for (const delay of [250, 600]) {
         const id = setTimeout(() => {
-          pendingTimers.delete(id);
+          trailingTimers.delete(id);
           refresh();
         }, delay);
-        pendingTimers.add(id);
+        trailingTimers.add(id);
       }
     };
 
@@ -827,51 +992,10 @@ window.__GOOFY = {
       window.addEventListener("resize", onResize, false);
     }
 
-    const hasUncoveredTopLeftElement = () => {
-      if (document.documentElement?.classList?.contains?.("goofy-fullscreen")) {
-        return false;
-      }
-      const { inset, maxLeft, maxTop } = this.getTrafficLightsBounds();
-      const isControlInZone = (el, limitLeft) => {
-        if (
-          !this.isElementVisible(el) ||
-          typeof el.getBoundingClientRect !== "function"
-        ) {
-          return false;
-        }
-        const rect = el.getBoundingClientRect();
-        return rect.left < limitLeft && rect.top < maxTop;
-      };
-      const navs = this.getVisibleSidebarNavs();
-      for (const nav of navs) {
-        const headings = this.queryAll(nav, 'h1, h2, [role="heading"]');
-        for (const heading of headings) {
-          if (isControlInZone(heading, maxLeft)) return true;
-        }
-        const controls = this.queryAll(nav, this.TOP_LEFT_CONTROL_SELECTOR);
-        for (const control of controls) {
-          if (control.closest?.('[role="grid"], [role="tablist"]')) continue;
-          if (isControlInZone(control, maxLeft)) return true;
-        }
-      }
-      if (navs.length === 0) {
-        for (const main of this.getVisibleTopLeftMains()) {
-          const headings = this.queryAll(main, 'h1, h2, [role="heading"]');
-          for (const heading of headings) {
-            if (isControlInZone(heading, maxLeft)) return true;
-          }
-          const controls = this.queryAll(main, this.TOP_LEFT_CONTROL_SELECTOR);
-          for (const control of controls) {
-            if (control.closest?.('[role="grid"], [role="tablist"]')) continue;
-            if (isControlInZone(control, maxLeft)) return true;
-          }
-        }
-      }
-      for (const dialog of this.getVisibleTopLeftDialogs()) {
-        const controls = this.queryAll(dialog, this.TOP_LEFT_CONTROL_SELECTOR);
-        for (const control of controls) {
-          if (isControlInZone(control, inset)) return true;
-        }
+    const hasNewUncoveredTopLeftElement = () => {
+      const currentUncovered = getUncoveredTopLeftMap();
+      for (const [el, pos] of currentUncovered) {
+        if (lastUncovered.get(el) !== pos) return true;
       }
       return false;
     };
@@ -880,18 +1004,16 @@ window.__GOOFY = {
       if (document.hidden) return;
       const currentHref = window.location?.href || "";
       const currentHasNav = this.getVisibleSidebarNavs().length > 0;
+      const currentHasMain = this.getVisibleTopLeftMains().length > 0;
       const markedStale = lastMarked.some(
         (el) => !document.contains(el) || !this.isElementVisible(el),
       );
-      const missingMarker =
-        lastMarked.length === 0 &&
-        (currentHasNav || this.getVisibleTopLeftMains().length > 0);
       if (
         currentHref !== lastHref ||
         currentHasNav !== lastHasNav ||
+        currentHasMain !== lastHasMain ||
         markedStale ||
-        missingMarker ||
-        hasUncoveredTopLeftElement()
+        hasNewUncoveredTopLeftElement()
       ) {
         refresh();
       }
@@ -904,10 +1026,7 @@ window.__GOOFY = {
           clearTimeout(resizeTimer);
           resizeTimer = null;
         }
-        for (const id of pendingTimers) {
-          clearTimeout(id);
-        }
-        pendingTimers.clear();
+        clearBurstTimers();
         if (
           clickHandler &&
           typeof document.removeEventListener === "function"
